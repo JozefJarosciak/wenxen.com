@@ -627,6 +627,33 @@
       return withEntry(attempts, (entry) => entry.web3.eth.getCode(addr));
     }
 
+    // One JSON-RPC batch request → many eth_getCode results in a single
+    // HTTP round-trip. Throws if the endpoint rejects batching; callers
+    // fall back to per-address getCode().
+    async function batchGetCode(addrs, attempts = 4) {
+      return withEntry(attempts, async (entry) => {
+        if (!/^https?:/i.test(entry.url)) throw new Error('batch requires a direct RPC URL');
+        const payload = addrs.map((a, i) => ({ jsonrpc: '2.0', id: i, method: 'eth_getCode', params: [a, 'latest'] }));
+        const res = await fetch(entry.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const arr = await res.json();
+        if (!Array.isArray(arr) || arr.length !== addrs.length) throw new Error('malformed batch response');
+        const out = new Array(addrs.length);
+        for (const item of arr) {
+          const id = Number(item?.id);
+          if (!Number.isInteger(id) || id < 0 || id >= addrs.length || typeof item?.result !== 'string') {
+            throw new Error(item?.error?.message || 'batch item error');
+          }
+          out[id] = item.result;
+        }
+        return out;
+      });
+    }
+
     // Read a contract method's value at a specific historic block.
     async function callContractAtBlock(abi, address, method, args, blockNum, attempts = 6) {
       return withEntry(attempts, async (entry) => {
@@ -641,7 +668,7 @@
       return pool.map(p => ({ url: p.url, failures: p.failures, banned: p.banned, coolingFor: Math.max(0, p.cooldownUntil - Date.now()) }));
     }
 
-    return { callContract, callContractAtBlock, getBlockNumber, getTransactionReceipt, getCode, size, liveSize, summary };
+    return { callContract, callContractAtBlock, getBlockNumber, getTransactionReceipt, getCode, batchGetCode, size, liveSize, summary };
   }
 
   // Minimal XEN ABI for userMints probe — used to verify whether a proxy
@@ -662,6 +689,40 @@
     stateMutability: 'view',
     type: 'function'
   }];
+
+  // Multicall3 — canonical deployment, same address on every supported chain
+  // (Ethereum, Base, Avalanche, BSC, Moonbeam, Polygon, Optimism). Lets us
+  // pack hundreds of userMints probes into a single eth_call during JIT
+  // claim-time verification instead of one RPC round-trip per proxy.
+  const MULTICALL3_DEFAULT = '0xcA11bde05977b3631167028862bE2a173976CA11';
+  const MULTICALL3_ABI = [{
+    inputs: [{
+      components: [
+        { internalType: 'address', name: 'target',       type: 'address' },
+        { internalType: 'bool',    name: 'allowFailure', type: 'bool'    },
+        { internalType: 'bytes',   name: 'callData',     type: 'bytes'   }
+      ],
+      internalType: 'struct Multicall3.Call3[]',
+      name: 'calls',
+      type: 'tuple[]'
+    }],
+    name: 'aggregate3',
+    outputs: [{
+      components: [
+        { internalType: 'bool',  name: 'success',    type: 'bool'  },
+        { internalType: 'bytes', name: 'returnData', type: 'bytes' }
+      ],
+      internalType: 'struct Multicall3.Result[]',
+      name: 'returnData',
+      type: 'tuple[]'
+    }],
+    stateMutability: 'payable',
+    type: 'function'
+  }];
+
+  function getMulticall3Address() {
+    return window.chainManager?.getContractAddress?.('MULTICALL3') || MULTICALL3_DEFAULT;
+  }
 
   function getXenAddress() {
     return (window.chainManager?.getContractAddress('XEN_CRYPTO')
@@ -1284,28 +1345,81 @@
     const ownerLc = lc(owner);
     const saltNorm = normalizeSaltHex(saltHex);
 
-    // Step 1: per-proxy XEN.userMints probe. Classifies into recoverable /
-    // pendingMaturity / claimed-no-mint / unverified.
-    const claimedCandidates = []; // [{idx, proxyAddr, rec}]
+    if (indices.length > 200) {
+      try { window.showToast?.(`Verifying ${indices.length.toLocaleString()} VMUs on-chain…`, 'info'); } catch (_) {}
+    }
+
+    // Proxy addresses are pure CREATE2 math — compute them all up front.
+    const items = [];
+    for (const idx of indices) {
+      const proxyAddr = computeProxyAddress(web3, cointoolAddr, idx, saltNorm, ownerLc);
+      if (proxyAddr) items.push({ idx, proxyAddr });
+      else unverified.push(idx);
+    }
+
+    // Step 1: XEN.userMints probe for every proxy. Classifies into
+    // recoverable / pendingMaturity / claimed-no-mint / unverified.
+    // Batched through Multicall3 — hundreds of probes per eth_call — so a
+    // large selection classifies in a handful of round-trips instead of one
+    // RPC call per proxy. Per-proxy probing remains as the fallback.
+    const claimedCandidates = []; // [{idx, proxyAddr}]
+    const classify = (idx, proxyAddr, info) => {
+      const term = Number(info.term);
+      const matTs = Number(info.maturityTs);
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (!Number.isFinite(term) || term <= 0) claimedCandidates.push({ idx, proxyAddr });
+      else if (matTs > nowSec) pendingMaturity.push(idx);
+      else recoverable.push(idx);
+    };
+
+    let perProxy = items;
+    const mcAddr = getMulticall3Address();
+    if (mcAddr && items.length > 1) {
+      const MC_CHUNK = 400;   // userMints probes per aggregate3 eth_call
+      const MC_PARALLEL = 4;  // concurrent aggregate3 calls across the pool
+      const chunks = [];
+      for (let i = 0; i < items.length; i += MC_CHUNK) chunks.push(items.slice(i, i + MC_CHUNK));
+      const failedChunks = [];
+      for (let i = 0; i < chunks.length; i += MC_PARALLEL) {
+        await Promise.all(chunks.slice(i, i + MC_PARALLEL).map(async (chunk) => {
+          try {
+            const calls = chunk.map(({ proxyAddr }) => ({
+              target: xenAddr,
+              allowFailure: true,
+              callData: web3.eth.abi.encodeFunctionCall(XEN_USERMINTS_ABI[0], [proxyAddr])
+            }));
+            const results = await pool.callContract(MULTICALL3_ABI, mcAddr, 'aggregate3', [calls]);
+            for (let j = 0; j < chunk.length; j++) {
+              const r = results?.[j];
+              if (!r || !r.success || !r.returnData || r.returnData === '0x') {
+                unverified.push(chunk[j].idx);
+                continue;
+              }
+              try {
+                const info = web3.eth.abi.decodeParameters(XEN_USERMINTS_ABI[0].outputs, r.returnData);
+                classify(chunk[j].idx, chunk[j].proxyAddr, info);
+              } catch (_) {
+                unverified.push(chunk[j].idx);
+              }
+            }
+          } catch (_) {
+            failedChunks.push(chunk); // whole chunk failed — probe per-proxy below
+          }
+        }));
+      }
+      perProxy = failedChunks.flat();
+      if (perProxy.length > 0) {
+        console.warn(`[COINTOOL] Multicall verification failed for ${perProxy.length} proxies; probing individually`);
+      }
+    }
+
     const PARALLEL = Math.max(1, Math.min(pool.liveSize() * 2, 8));
-    for (let i = 0; i < indices.length; i += PARALLEL) {
-      const slice = indices.slice(i, i + PARALLEL);
-      await Promise.all(slice.map(async (idx) => {
-        const proxyAddr = computeProxyAddress(web3, cointoolAddr, idx, saltNorm, ownerLc);
+    for (let i = 0; i < perProxy.length; i += PARALLEL) {
+      const slice = perProxy.slice(i, i + PARALLEL);
+      await Promise.all(slice.map(async ({ idx, proxyAddr }) => {
         try {
           const info = await pool.callContract(XEN_USERMINTS_ABI, xenAddr, 'userMints', [proxyAddr], 20);
-          const term = Number(info.term);
-          const matTs = Number(info.maturityTs);
-          const nowSec = Math.floor(Date.now() / 1000);
-          if (!Number.isFinite(term) || term <= 0) {
-            const id = makeProxyId(ownerLc, saltNorm, idx);
-            const rec = await getProxyById(db, id);
-            claimedCandidates.push({ idx, proxyAddr, rec });
-          } else if (matTs > nowSec) {
-            pendingMaturity.push(idx);
-          } else {
-            recoverable.push(idx);
-          }
+          classify(idx, proxyAddr, info);
         } catch (_) {
           unverified.push(idx);
         }
@@ -1315,35 +1429,64 @@
 
     // Step 2: for proxies XEN says have no pending mint, probe eth_getCode
     // to decide whether to remint via f() (proxy still exists) or t_()
-    // (proxy bytecode gone, must redeploy).
-    for (let i = 0; i < claimedCandidates.length; i += PARALLEL) {
-      const slice = claimedCandidates.slice(i, i + PARALLEL);
-      await Promise.all(slice.map(async ({ idx, proxyAddr, rec }) => {
+    // (proxy bytecode gone, must redeploy). One JSON-RPC batch per chunk,
+    // per-proxy fallback when the endpoint rejects batching.
+    const codeByIdx = new Map(); // idx -> true/false; absent when unknown
+    const CODE_CHUNK = 200;
+    let codeBatchSupported = true;
+    for (let i = 0; i < claimedCandidates.length; i += CODE_CHUNK) {
+      const chunk = claimedCandidates.slice(i, i + CODE_CHUNK);
+      let codes = null;
+      if (codeBatchSupported) {
         try {
-          const code = await pool.getCode(proxyAddr, 20);
-          const hasCode = !!(code && code !== '0x' && code !== '0x0');
-          if (hasCode) mintableF.push(idx);
-          else mintableT.push(idx);
-          if (rec) {
-            const nowSec = Math.floor(Date.now() / 1000);
-            if (rec.Status !== 'Claimed') {
-              rec.Status = 'Claimed';
-              if (!Array.isArray(rec.History)) rec.History = [];
-              rec.History.push({ type: 'claim_inferred', ts: nowSec });
-              corrections.set(rec.id, rec);
-            }
-            if (rec.ProxyCodeExists !== hasCode) {
-              rec.ProxyCodeExists = hasCode;
-              corrections.set(rec.id, rec);
-            }
-          }
+          codes = await pool.batchGetCode(chunk.map(c => c.proxyAddr));
         } catch (_) {
-          // Can't determine — default to t_() (recreate is always safe).
-          mintableT.push(idx);
+          codeBatchSupported = false; // per-proxy fallback below
         }
-      }));
-      await new Promise(r => setTimeout(r, 60));
+      }
+      if (codes) {
+        chunk.forEach((c, j) => codeByIdx.set(c.idx, !!(codes[j] && codes[j] !== '0x' && codes[j] !== '0x0')));
+        continue;
+      }
+      for (let k = 0; k < chunk.length; k += PARALLEL) {
+        const slice = chunk.slice(k, k + PARALLEL);
+        await Promise.all(slice.map(async (c) => {
+          try {
+            const code = await pool.getCode(c.proxyAddr, 20);
+            codeByIdx.set(c.idx, !!(code && code !== '0x' && code !== '0x0'));
+          } catch (_) {
+            // Can't determine — leave unknown; defaults to t_() (recreate is always safe).
+          }
+        }));
+        await new Promise(r => setTimeout(r, 60));
+      }
     }
+
+    for (const { idx } of claimedCandidates) {
+      if (codeByIdx.get(idx) === true) mintableF.push(idx);
+      else mintableT.push(idx);
+    }
+
+    // Patch local DB so the table reflects truth on next refresh. Only for
+    // proxies whose code state we actually determined.
+    await Promise.all(claimedCandidates.map(async ({ idx }) => {
+      const hasCode = codeByIdx.get(idx);
+      if (hasCode === undefined) return;
+      try {
+        const rec = await getProxyById(db, makeProxyId(ownerLc, saltNorm, idx));
+        if (!rec) return;
+        if (rec.Status !== 'Claimed') {
+          rec.Status = 'Claimed';
+          if (!Array.isArray(rec.History)) rec.History = [];
+          rec.History.push({ type: 'claim_inferred', ts: Math.floor(Date.now() / 1000) });
+          corrections.set(rec.id, rec);
+        }
+        if (rec.ProxyCodeExists !== hasCode) {
+          rec.ProxyCodeExists = hasCode;
+          corrections.set(rec.id, rec);
+        }
+      } catch (_) {}
+    }));
 
     if (corrections.size > 0) {
       try { await bulkPutProxies(db, Array.from(corrections.values())); } catch (_) {}
