@@ -86,16 +86,17 @@
     w3.__rpcIndex = (w3.__rpcIndex + 1) % w3.__rpcList.length;
     const next = w3.__rpcList[w3.__rpcIndex];
     try { w3.setProvider(new window.Web3.providers.HttpProvider(next)); } catch {}
-    try { document.getElementById("rpcStatus") && (document.getElementById("rpcStatus").textContent = `via ${next}`); } catch {}
   }
 
-  async function withRetry(w3, label, fn){
+  async function withRetry(w3, label, fn, { ui, target = w3, onRetry } = {}){
     const max = Math.max(6, (w3.__rpcList?.length || 4) * 2);
     let lastErr;
     for (let i=0;i<max;i++){
+      if (i > 0) onRetry?.(i + 1, max);
       try {
-        return await fn();
+        return ui ? await ui.withRpc(target, fn) : await fn();
       } catch(e) {
+        ui?.scanSignal?.throwIfAborted();
         lastErr = e;
         await new Promise(r=>setTimeout(r, 200));
         rotateRpc(w3);
@@ -279,24 +280,31 @@
       text.includes('erc721: invalid token id');
   }
 
-  async function reconcileStoredRowsForAddress(db, w3, contract, address) {
-    const addr = cleanHexAddr(address);
+  async function reconcileStoredRows(db, w3, contract, addresses, ui, onProgress) {
+    const list = Array.isArray(addresses) ? addresses : [addresses];
+    const owners = new Set(list.filter(Boolean).map(cleanHexAddr));
+    ui?.setSource();
+    ui?.setStage('verifying', 'Verifying Stake XENFT ownership');
     const rows = await getAll(db);
+    const pending = rows.filter(row => {
+      const owner = cleanHexAddr(row?.owner);
+      return owner && (!owners.size || owners.has(owner)) &&
+        String(row.status || '').toLowerCase() !== 'claimed' && String(row.tokenId || '').trim();
+    });
     const nowSec = Math.floor(Date.now() / 1000);
     let changed = 0;
-
-    for (const row of rows) {
-      if (!row || cleanHexAddr(row.owner) !== addr) continue;
-      if (String(row.status || '').toLowerCase() === 'claimed') continue;
-
-      const tokenId = String(row.tokenId || '').trim();
-      if (!tokenId) continue;
+    let checked = 0;
+    onProgress?.(checked, pending.length);
+    for (const row of pending) {
+      const addr = cleanHexAddr(row.owner);
+      const tokenId = String(row.tokenId).trim();
 
       try {
         const onChainOwner = cleanHexAddr(await withRetry(
           w3,
           `ownerOf Stake XENFT #${tokenId}`,
-          () => contract.methods.ownerOf(tokenId).call()
+          () => contract.methods.ownerOf(tokenId).call(),
+          { ui, target: contract, onRetry: (attempt, max) => onProgress?.(checked, pending.length, attempt, max) }
         ));
 
         if (onChainOwner && onChainOwner !== addr) {
@@ -305,6 +313,7 @@
           changed++;
         }
       } catch (error) {
+        ui?.scanSignal?.throwIfAborted();
         if (!isOwnerOfMissingTokenError(error)) {
           debugLog(`[StakeXENFT] ownerOf reconciliation failed for #${tokenId}:`, error);
           continue;
@@ -322,15 +331,18 @@
         }
         await save(db, row);
         changed++;
+      } finally {
+        checked++;
+        onProgress?.(checked, pending.length);
       }
 
-      if (changed % 10 === 0) {
+      if (checked % 10 === 0) {
         await (window.yieldToUi?.() || new Promise(resolve => setTimeout(resolve, 0)));
       }
     }
 
     if (changed) {
-      debugLog(`[StakeXENFT] Reconciled ${changed} stored row(s) for ${addr}`);
+      debugLog(`[StakeXENFT] Reconciled ${changed} stored row(s)`);
     }
     return changed;
   }
@@ -441,13 +453,14 @@
     const chainId = window.chainManager?.getCurrentConfig()?.id || 1;
 
     if (window.explorerApiClient?.fetchTokenNftTxs) {
-      return window.explorerApiClient.fetchTokenNftTxs({
+      return window.progressUI.waitForScan(() => window.explorerApiClient.fetchTokenNftTxs({
+        signal: window.progressUI.scanSignal,
         address: userAddress,
         contractAddress: contractAddr,
         startBlock,
         endBlock,
         apiKey
-      });
+      }));
     }
     
     // Use Etherscan V2 multichain API for all chains (including Base with chainId 8453)
@@ -499,10 +512,9 @@
 
 
   // --- Main Scan Function ---
-  async function scan(){
+  async function scan({ forceRescan = !!document.getElementById('forceRescan')?.checked } = {}){
     const addresses = getAddressesFromSettings();
     const etherscanApiKey = document.getElementById("etherscanApiKey")?.value.trim();
-    const forceRescan = document.getElementById('forceRescan')?.checked;
 
     if (!addresses.length) {
       alert("Add at least one address in Settings to scan Stake XENFTs.");
@@ -522,18 +534,18 @@
     const currentChain = window.chainManager?.getCurrentChain?.() || 'ETHEREUM';
     debugLog(`[XENFT Stake Scanner] Starting scan on ${currentChain} with contract ${contractAddr}`);
 
-    const addrLbl = document.getElementById("addressProgressText");
-    const tokenBar = document.getElementById("tokenProgressBar");
-    const tokenTxt = document.getElementById("tokenProgressText");
-    if (window.progressUI) { window.progressUI.show(true); window.progressUI.setType('Stake XENFTs'); }
+    const ui = window.progressUI;
+    ui?.show(true);
+    ui?.setType('Stake XENFTs');
 
     for (let aIndex = 0; aIndex < addresses.length; aIndex++){
+      ui.scanSignal?.throwIfAborted();
       const addr = cleanHexAddr(addresses[aIndex]);
       try {
+        ui?.setAddress(aIndex + 1, addresses.length, addr);
+        ui?.setStage('fetching', 'Reading latest block');
         // Fetch latest block for each address to ensure freshness
-        const latestBlock = await withRetry(w3, `getBlockNumber for ${addr.slice(0,6)}`, () => w3.eth.getBlockNumber());
-
-        if (addrLbl) addrLbl.textContent = `Scanning address ${aIndex+1} of ${addresses.length}: ${window.progressUI ? window.progressUI.shortAddr(addr) : addr.slice(0,6)+"…"+addr.slice(-4)}`;
+        const latestBlock = await withRetry(w3, 'getBlockNumber', () => w3.eth.getBlockNumber(), { ui });
 
         if (forceRescan) {
           await clearScanState(db, addr);
@@ -544,24 +556,29 @@
         const startBlock = scanState ? scanState.lastScannedBlock + 1 : creationBlock;
 
         if (startBlock > latestBlock && !forceRescan) {
-          if(tokenTxt) tokenTxt.textContent = `Stake XENFTs for ${addr.slice(0,6)}... are up to date.`;
-          await reconcileStoredRowsForAddress(db, w3, c, addr);
+          await reconcileStoredRows(db, w3, c, addr, ui);
+          ui?.setSource();
+          ui?.setStage('complete', 'Stake XENFTs are up to date');
           await new Promise(r => setTimeout(r, 500));
           continue;
         }
 
+        ui?.setStage('fetching', 'Fetching Stake XENFT transfers', null, null, `Blocks ${startBlock}–${latestBlock}`);
+        ui?.setSource('Explorer', 'Etherscan');
         const newTxs = await fetchStakeTxsInRange(addr, etherscanApiKey, startBlock, latestBlock);
 
         if (!newTxs.length) {
-          await reconcileStoredRowsForAddress(db, w3, c, addr);
+          await reconcileStoredRows(db, w3, c, addr, ui);
+          ui.scanSignal?.throwIfAborted();
           await putScanState(db, addr, latestBlock);
-          if(tokenTxt) tokenTxt.textContent = `No new Stake XENFT activity found for ${addr.slice(0,6)}...`;
+          ui?.setSource();
+          ui?.setStage('complete', 'No new Stake XENFT activity');
           await new Promise(r => setTimeout(r, 500));
           continue;
         }
 
-        if (tokenBar) { tokenBar.value = 0; tokenBar.max = Math.max(1, newTxs.length); }
-        if (tokenTxt) tokenTxt.textContent = `Found ${newTxs.length} new transactions. Processing…`;
+        ui?.setSource();
+        ui?.setStage('processing', 'Processing Stake XENFT transfers', 0, newTxs.length);
 
         // Get process progress for crash recovery
         let processProgress = null;
@@ -582,19 +599,19 @@
         let _lastUi = 0;
 
         for (let i=startFromIndex; i < newTxs.length; i++) {
+          ui.scanSignal?.throwIfAborted();
           const tx = newTxs[i];
           const tokenId = String(tx.tokenID);
 
           const done = i + 1;
-          if (tokenBar) tokenBar.value = done;
-          if (window.progressUI) window.progressUI.setStage('Processing Stake XENFT txs', done, newTxs.length, `Token #${tokenId}`);
+          ui?.setStage('processing', 'Processing Stake XENFT transfers', i, newTxs.length, `Token #${tokenId}`);
           const now = Date.now();
           if (now - _lastUi > 300) {
             const elapsed = (now - _startedAt) / 1000;
             const rate = done / Math.max(1, elapsed);
             const remain = Math.max(0, newTxs.length - done);
             const eta = rate > 0 ? remain / rate : 0;
-            if (window.progressUI) window.progressUI.setEta(eta);
+            ui?.setEta(eta);
             _lastUi = now;
           }
 
@@ -611,23 +628,25 @@
 
           if (isMint && !existing) {
             try {
-              const uri = await withRetry(w3, `tokenURI for #${tokenId}`, async () => await c.methods.tokenURI(tokenId).call());
+              const uri = await withRetry(w3, `tokenURI for #${tokenId}`, () => c.methods.tokenURI(tokenId).call(), { ui, target: c });
               const meta = extractJsonFromDataUri(uri);
               const attrs = Array.isArray(meta?.attributes) ? meta.attributes : [];
 
               let amount = parseNumLoose(findAttr(attrs, 'amount')?.value);
+              let amountWei;
               let term = parseNumLoose(findAttr(attrs, 'term')?.value);
               let apy = parseNumLoose(findAttr(attrs, 'apy')?.value);
 
               if (!Number.isFinite(term) || term <= 0) {
                 try {
-                  const txDetails = await w3.eth.getTransaction(tx.hash);
+                  const txDetails = await window.progressUI.withRpc(w3, () => w3.eth.getTransaction(tx.hash));
                   if (txDetails && typeof txDetails.input === 'string' && txDetails.input.slice(0,10).toLowerCase() === '0xd7fa023d') {
-                    const [amt, t] = w3.eth.abi.decodeParameters(['uint256','uint256'], '0x' + txDetails.input.slice(10));
+                    const { 0: amt, 1: t } = w3.eth.abi.decodeParameters(['uint256','uint256'], '0x' + txDetails.input.slice(10));
                     term = Number(t);
-                    amount = amt;
+                    amountWei = String(amt);
+                    amount = w3.utils.fromWei(amountWei, 'ether');
                   }
-                } catch (e) { /* ignore */ }
+                } catch (e) { ui.scanSignal?.throwIfAborted(); }
               }
 
               const mintTs = Number(tx.timeStamp);
@@ -646,6 +665,7 @@
                 tokenId,
                 owner: addr,
                 amount: String(amount || "0"),
+                amountWei,
                 term: term || 0,
                 apy: apy || 0,
                 startTs: mintTs || 0,
@@ -677,49 +697,37 @@
             await save(db, existing);
             // Save progress after each transaction for crash recovery
             await saveProcessProgress(db, addr, i, tx.hash, i + 1);
-            if (tokenTxt) tokenTxt.textContent = `Token #${tokenId} transferred to ${existing.owner.slice(0,6)}...`;
           } else {
             // Save progress even for transactions that don't result in changes
             await saveProcessProgress(db, addr, i, tx.hash, i + 1);
           }
         }
-        await reconcileStoredRowsForAddress(db, w3, c, addr);
+        await reconcileStoredRows(db, w3, c, addr, ui);
+        ui.scanSignal?.throwIfAborted();
         await putScanState(db, addr, latestBlock);
         // Clear progress on successful completion of address scanning
         await clearProcessProgress(db, addr);
         debugLog(`[XENFT Stake] Scan completed successfully for ${addr} - cleared process progress`);
       } catch (error) {
+        if (ui.scanSignal?.aborted) return;
         console.error(`Failed to complete scan for address ${addr}:`, error);
-        if (tokenTxt) tokenTxt.textContent = `Error scanning ${addr.slice(0,6)}... See console.`;
+        ui?.setStage('paused', 'Could not scan address');
       }
     }
 
-    if (tokenTxt) tokenTxt.textContent = "Stake scan complete.";
-    setTimeout(()=>{
-      if (!window.__scanAllActive) {
-        if (window.progressUI) window.progressUI.show(false);
-        else if (progContainer) progContainer.style.display = "none";
-      }
-    }, 1200);
+    ui?.setSource();
+    ui?.setStage('complete', 'Stake XENFT scan finished');
+    if (!window.__scanUnifiedActive) setTimeout(() => ui?.show(false), 1200);
   }
 
-  async function reconcile(addresses) {
+  async function reconcile(addresses, onProgress) {
     const configured = addresses === undefined ? getAddressesFromSettings() : addresses;
-    let list = Array.isArray(configured) ? configured : [configured];
     const w3 = newWeb3();
     const db = await openDB();
     const contractAddr = getContractAddress();
     const c = new w3.eth.Contract(window.xenftStakeAbi, contractAddr);
-    let changed = 0;
     try {
-      if (!list.filter(Boolean).length) {
-        const rows = await getAll(db);
-        list = Array.from(new Set(rows.map(row => cleanHexAddr(row?.owner)).filter(Boolean)));
-      }
-      for (const address of list.filter(Boolean)) {
-        changed += await reconcileStoredRowsForAddress(db, w3, c, address);
-      }
-      return changed;
+      return await reconcileStoredRows(db, w3, c, configured, null, onProgress);
     } finally {
       try { db.close(); } catch (_) {}
     }

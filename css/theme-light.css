@@ -101,6 +101,12 @@ body.light-mode .btn-mint:hover {
   background: #dbeafe;
   border-color: #93c5fd
 }
+body.light-mode #tab-mint .btn-mint {
+  background: #2563eb;
+  color: #fff;
+  border-color: #2563eb;
+}
+body.light-mode #tab-mint .btn-mint:hover { background: #1d4ed8; border-color: #1d4ed8; }
 body.light-mode #calendar-xen-total #estXenUsd {
   color: #085903;
   font-weight: 600;
@@ -165,26 +171,6 @@ body.light-mode .step-detail {
 body.light-mode .onboarding-footer {
   border-top-color: rgba(0, 0, 0, 0.1);
 }
-/* Ensure ALL elements inside progressContainer have matching background */
-body.light-mode #progressContainer * {
-  background: #fff5f5 !important; /* force same as progressContainer */
-}
-body.light-mode #tokenProgressText,
-body.light-mode #addressProgressText,
-body.light-mode #addressProgressContainer,
-body.light-mode #tokenProgressContainer,
-body.light-mode #scanTypeLine,
-body.light-mode #etrText,
-body.light-mode #rpcStatus {
-  background: #fff5f5 !important; /* same as progressContainer */
-}
-/* Remove borders from progress text elements */
-body.light-mode #tokenProgressText,
-body.light-mode #addressProgressText,
-body.light-mode #rpcStatus {
-  border: none !important;
-}
-
 /* Flatpickr calendar styling for light theme */
 body.light-mode .flatpickr-calendar {
   background: #ffffff;
@@ -257,6 +243,11 @@ body.light-mode .flatpickr-day.prevMonthDay,
 body.light-mode .flatpickr-day.nextMonthDay {
   color: #9ca3af;
   opacity: 0.6;
+}
+
+body.light-mode .wenxen-calendar-badge {
+  background: #063d85;
+  color: #fff7a8;
 }
 
 body.light-mode .flatpickr-months .flatpickr-month {

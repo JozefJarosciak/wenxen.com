@@ -32,7 +32,7 @@ function initializeXenTotalBreakdown() {
       let totalUsd = 0;
       
       breakdown.forEach(item => {
-        // ONLY count maturing mints, NOT wallet balances
+        // Use the filtered estimate without wallet holdings.
         const xenAmount = BigInt(item.xen);
         totalXen += xenAmount;
         const usdValue = (typeof xenUsdPrice === 'number' && xenUsdPrice > 0)
@@ -104,11 +104,11 @@ function initializeXenTotalBreakdown() {
     
     try {
       const breakdown = JSON.parse(badge.dataset.breakdown);
-      if (!breakdown || breakdown.length === 0) {
+      if (!Array.isArray(breakdown)) {
         return '<p class="xen-breakdown-placeholder">No data available</p>';
       }
       
-      // Sort by XEN amount descending (maturing mints only)
+      // Sort by XEN amount descending
       breakdown.sort((a, b) => {
         const xenA = BigInt(a.xen);
         const xenB = BigInt(b.xen);
@@ -128,7 +128,7 @@ function initializeXenTotalBreakdown() {
       let totalUsd = 0;
       
       breakdown.forEach(item => {
-        // ONLY count maturing mints, NOT wallet balances
+        // Use the filtered estimate without wallet holdings.
         const xenAmount = BigInt(item.xen);
         totalXen += xenAmount;
 
@@ -140,7 +140,7 @@ function initializeXenTotalBreakdown() {
           maximumFractionDigits: 0
         }) : '-';
 
-        // Calculate USD value based on maturing mints only
+        // Calculate USD value for this address
         const usdValue = (typeof xenUsdPrice === 'number' && xenUsdPrice > 0)
           ? xenTokens * xenUsdPrice
           : 0;

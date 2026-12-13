@@ -131,12 +131,6 @@ export const web3Utils = {
     try {
       web3.setProvider(new window.Web3.providers.HttpProvider(nextRPC));
 
-      // Update status indicator if available
-      const statusElement = document.getElementById('rpcStatus');
-      if (statusElement) {
-        statusElement.textContent = `via ${nextRPC}`;
-      }
-
       return true;
     } catch (error) {
       console.warn('Failed to rotate RPC:', error);

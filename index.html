@@ -81,10 +81,10 @@
   <script type="text/javascript" src="https://cdn.jsdelivr.net/npm/luxon@3.4.4/build/global/luxon.min.js"></script>
   <script src="https://unpkg.com/tabulator-tables@6.3.0/dist/js/tabulator.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/web3@1.7.5/dist/web3.min.js"></script>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/flatpickr.min.css">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr@4.6.13/dist/flatpickr.min.css">
   <!-- Dark theme for Flatpickr (toggled via JS) -->
-  <link id="flatpickrDarkCss" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr/dist/themes/dark.css" disabled>
-  <script src="https://cdn.jsdelivr.net/npm/flatpickr"></script>
+  <link id="flatpickrDarkCss" rel="stylesheet" href="https://cdn.jsdelivr.net/npm/flatpickr@4.6.13/dist/themes/dark.css" disabled>
+  <script src="https://cdn.jsdelivr.net/npm/flatpickr@4.6.13/dist/flatpickr.min.js"></script>
   <link rel="stylesheet" href="./css/base.css?v=PLACEHOLDER">
   <link rel="stylesheet" href="./css/theme-light.css?v=PLACEHOLDER">
   <link rel="stylesheet" href="./css/theme-dark.css?v=PLACEHOLDER">
@@ -332,6 +332,7 @@
         <button id="centerCalendarBtn" class="chip chip-ghost" aria-label="Center calendar on today"> Center Calendar</button>
         <div id="calendar"></div>
         <div id="calendar-xen-total">
+          <span id="xenTotalLoading" role="status">Loading totals…</span>
           <div id="xenTotalCompact">
             <!-- Collapsed total row will be inserted here -->
           </div>
@@ -341,6 +342,8 @@
           <!-- Hidden elements for data storage -->
           <span id="estXenTotal">0</span>
           <span id="estXenUsd"></span>
+          <small id="dashboardPriceTime" class="data-time"></small>
+          <small id="mintRankBasis" class="data-time" title="Mint rewards depend on global rank at claim. Estimates assume an on-time claim."></small>
         </div>
       </div>
       <div class="details-wrap"><h2 class="details-title">Mint Details</h2>
@@ -374,17 +377,30 @@
           <div id="scanSetupHint" class="scan-setup-hint" aria-live="polite"></div>
 
 
-          <div id="progressContainer">
-            <div id="scanTypeLine"><strong id="scanTypeText"></strong></div>
-            <div id="addressProgressContainer"><span id="addressProgressText"></span><span
-              id="rpcStatus"></span></div>
-            <div id="tokenProgressContainer">
-              <progress id="tokenProgressBar" value="0" max="100"></progress>
-              <span id="etrText" aria-live="polite"></span><span id="tokenProgressText"
-                                                                 aria-live="polite"></span>
-            </div>
-            <div id="scanActions" class="scan-actions">
+          <div id="progressContainer" role="region" aria-label="Scan progress">
+            <div class="scan-progress-header">
+              <div>
+                <div id="scanTypeLine"><strong id="scanTypeText"></strong></div>
+                <div id="addressProgressText"></div>
+              </div>
               <button id="cancelScanBtn">Stop Scan</button>
+            </div>
+            <div id="tokenProgressContainer">
+              <div class="scan-progress-line">
+                <span id="tokenProgressText" role="status"></span>
+                <span id="scanProgressPercent" aria-hidden="true"></span>
+              </div>
+              <progress id="tokenProgressBar" aria-labelledby="tokenProgressText" max="100"></progress>
+              <div class="scan-progress-meta">
+                <span id="scanProgressCount"></span>
+                <span id="scanProgressDetail"></span>
+                <span id="scanProgressElapsed"></span>
+                <span id="etrText"></span>
+              </div>
+            </div>
+            <div class="scan-progress-source">
+              <span id="scanSourceLabel"></span>
+              <span id="rpcStatus"></span>
             </div>
           </div>
           <div id="summaryContainer" class="option2">
@@ -398,7 +414,8 @@
     <div class="filter-chips">
       <span>Filters:</span>
       <button class="chip active" data-filter="">All</button>
-      <button class="chip" data-filter="all-maturing">All Maturing</button>
+      <button class="chip" data-filter="all-maturing">Maturing</button>
+      <button class="chip" data-filter="matured" title="Claimed and claimable rewards at the current XEN price">Matured</button>
       <button class="chip" data-filter="this-month">This Month</button>
       <button class="chip" data-filter="next-month">Next Month</button>
       <button class="chip" data-filter="this-year">This Year</button>
@@ -418,10 +435,16 @@
       <button id="vmuChartToggle" class="collapsible-toggle" aria-expanded="false" aria-controls="vmuChartBody" type="button">+ Show Chart</button>
       <div id="vmuChartBody" class="collapsible-body" hidden>
         <div class="chart-controls">
-          <span class="muted">Metric:</span>
-          <div class="toggle-group" role="tablist" aria-label="Chart Metric">
-            <button id="vmuChartModeVMUs" class="toggle active" type="button" data-mode="vmus" aria-selected="true">VMUs</button>
-            <button id="vmuChartModeUSD" class="toggle" type="button" data-mode="usd" aria-selected="false">$ Value</button>
+          <div class="toggle-group" role="group" aria-label="Chart metric">
+            <button id="vmuChartModeVMUs" class="toggle active" type="button" data-mode="vmus" aria-pressed="true">VMUs</button>
+            <button id="vmuChartModeXEN" class="toggle" type="button" data-mode="xen" aria-pressed="false">XEN</button>
+            <button id="vmuChartModeUSD" class="toggle" type="button" data-mode="usd" aria-pressed="false">$ Value</button>
+          </div>
+          <div class="toggle-group" role="group" aria-label="Group maturities by">
+            <button class="toggle active" type="button" data-period="daily" aria-pressed="true">Daily</button>
+            <button class="toggle" type="button" data-period="weekly" aria-pressed="false" title="Monday through Sunday">Weekly</button>
+            <button class="toggle" type="button" data-period="monthly" aria-pressed="false">Monthly</button>
+            <button class="toggle" type="button" data-period="yearly" aria-pressed="false">Yearly</button>
           </div>
         </div>
         <div id="vmuChart"></div>
@@ -442,7 +465,19 @@
   </section>
   <section id="tab-mint" class="tab-panel" role="tabpanel" aria-labelledby="tab-button-mint">
     <div class="mint-header">
-      <h2>Mint / Stake</h2>
+    <section id="mintReadiness" class="mint-readiness" aria-live="polite">
+      <div class="mint-readiness-main">
+        <span id="mintReadinessDot" class="mint-status-dot" aria-hidden="true"></span>
+        <div><strong id="mintReadinessTitle">Connect your wallet</strong><span id="mintReadinessDetail">A wallet connection is required before submitting a transaction.</span></div>
+      </div>
+      <div class="mint-readiness-meta">
+        <span><small>Account</small><strong id="mintReadyAccount">Not connected</strong></span>
+        <span><small>App network</small><strong id="mintReadyAppNetwork">-</strong></span>
+        <span><small>Wallet network</small><strong id="mintReadyWalletNetwork">-</strong></span>
+      </div>
+      <button id="mintReadinessAction" type="button" class="btn">Connect wallet</button>
+      <button id="txHistoryOpen" type="button" class="chip" hidden>History</button>
+    </section>
 
       <!-- Wallet Balance Display -->
       <div id="walletBalanceCard" class="wallet-balance-card">
@@ -459,13 +494,32 @@
             <div class="balance-usd" id="xenTokenUsd">-</div>
           </div>
         </div>
-        <button id="refreshBalancesBtn" class="balance-refresh-btn" title="Refresh balances">
+        <small id="balanceTime" class="data-time"></small>
+        <button id="refreshBalancesBtn" class="balance-refresh-btn" title="Refresh balances" aria-label="Refresh wallet balances">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/>
           </svg>
         </button>
       </div>
     </div>
+
+    <fieldset class="mint-action-chooser">
+      <legend class="sr-only">Choose an action</legend>
+      <div class="mint-choice-grid" role="radiogroup" aria-label="Mint or stake action">
+        <button type="button" class="mint-choice-card is-selected" data-mint-action="mint" role="radio" aria-checked="true">
+          <svg class="mint-choice-icon" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="10" cy="6" rx="7" ry="3"/><path d="M3 6v10c0 3 7 4 10 3M3 11c0 2 5 3 9 3m5-8v5m1 2v8m-4-4h8"/></svg>
+          <strong>Mint VMUs</strong><small>Start a Cointool or Torrent mint</small>
+        </button>
+        <button type="button" class="mint-choice-card" data-mint-action="stake" role="radio" aria-checked="false">
+          <svg class="mint-choice-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-5 5v2"/></svg>
+          <strong>Stake XEN</strong><small>Lock XEN to earn yield</small>
+        </button>
+        <button type="button" class="mint-choice-card" data-mint-action="stake-xenft" role="radio" aria-checked="false">
+          <svg class="mint-choice-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10M8 5l9 5"/></svg>
+          <strong>Stake XENFT</strong><small>Hold your stake in a transferable NFT</small>
+        </button>
+      </div>
+    </fieldset>
 
     <!-- Action selector: Mint or Stake (always visible) -->
     <div class="mint-controls" id="actionControls">
@@ -479,13 +533,18 @@
       </div>
     </div>
 
-    <!-- Mint controls (hidden when Action=Stake) -->
+    <div class="mint-workspace">
+    <section id="mintFormPanel" aria-labelledby="mintFormTitle">
+      <h3 id="mintFormTitle">Mint settings</h3>
     <div class="mint-controls" id="mintControls">
       <!-- NEW: platform selector -->
       <div class="mint-field">
-        <br>
-        <label for="mintPlatform">Mint via</label>
-        <select id="mintPlatform" class="mint-input">
+        <label for="mintPlatform" class="sr-only">Mint via</label>
+        <div class="mint-platform-options" role="radiogroup" aria-label="Mint position type">
+          <button type="button" class="mint-platform-card is-selected" data-mint-platform="cointool" role="radio" aria-checked="true"><strong>Cointool VMUs</strong><small>Individual proxy positions</small></button>
+          <button type="button" class="mint-platform-card" data-mint-platform="xenft" role="radio" aria-checked="false"><strong>Torrent XENFT</strong><small>VMUs grouped in one NFT</small></button>
+        </div>
+        <select id="mintPlatform" class="mint-input sr-only" tabindex="-1" aria-hidden="true">
           <option value="cointool" selected>Cointool</option>
           <option value="xenft">XENFT (Torrent)</option>
         </select>
@@ -503,11 +562,12 @@
         <div id="apexTierWrap" class="mint-field">
           <label for="apexTier">APEX Tier</label>
           <select id="apexTier" class="mint-input">
-            <option value="rare" selected>Rare (500,000,000)</option>
-            <option value="epic">Epic (1,000,000,000)</option>
-            <option value="legendary">Legendary (2,500,000,000)</option>
-            <option value="exotic">Exotic (5,000,000,000)</option>
-            <option value="xunicorn">Xunicorn (10,000,000,000)</option>
+            <option value="rare" selected>Rare · 500M</option>
+            <option value="epic">Epic · 1B</option>
+            <option value="legendary">Legendary · 2.5B</option>
+            <option value="exotic">Exotic · 5B</option>
+            <option value="xunicorn">Xunicorn · 10B</option>
+            <option value="custom">Custom burn</option>
           </select>
         </div>
 
@@ -517,15 +577,16 @@
             <input type="number" id="xenftBurn" placeholder="e.g. 5000000000" min="0" step="1" class="mint-input" />
             <span id="xenftBurnHuman" class="muted" aria-live="polite"></span>
           </div>
-          <small class="muted">If APEX, approve will be requested automatically for the amount you enter.</small>
+          <small class="muted">APEX permanently burns this amount.</small>
 
         </div>
 
       </div>
 
       <div class="mint-field"><label for="mintVmus">VMUs</label><input type="number" id="mintVmus" value="1"
-                                                                       min="1" step="1" class="mint-input"></div>
-      <br>
+                                                                       min="1" max="128" step="1" class="mint-input" aria-describedby="mintVmusHelp">
+        <small id="mintVmusHelp" class="mint-field-help">Cointool supports a maximum of 128 VMUs in one mint transaction.</small>
+      </div>
       <div class="mint-field"><label for="mintTermDays">Term (days)</label>
         <div class="mint-term-row"><input
           type="number"
@@ -540,15 +601,10 @@
           autocapitalize="off"
           spellcheck="false"
         />
-          <button id="btnSetMaxTerm" type="button" class="btn-secondary">Set Max Term</button>
+          <button id="btnSetMaxTerm" type="button" class="btn-secondary">Max term</button>
         </div>
         <div id="termDatePreview" class="muted"></div>
       </div>
-    </div>
-    <br>
-    <div class="mint-actions" id="mintActions">
-      <button id="startMintBtn" class="btn-mint">Start Minting</button>
-      <div id="mintConnectHint" class="muted mint-inline-hint">Connect your wallet to mint.</div>
     </div>
 
     <!-- Stake controls (hidden by default; shown when Action=Stake) -->
@@ -557,7 +613,7 @@
         <label for="stakeAmount">Amount (XEN)</label>
         <div class="mint-inline-row">
           <input type="number" id="stakeAmount" placeholder="e.g. 1000000" min="0" step="1" class="mint-input" />
-          <button id="btnStakeGetBalance" type="button" class="btn-secondary">Get Balance</button>
+          <button id="btnStakeGetBalance" type="button" class="btn-secondary">Max</button>
         </div>
         <div id="stakePercentOptions" class="muted mint-inline-hint">
           Use:
@@ -584,15 +640,10 @@
           autocapitalize="off"
           spellcheck="false"
         />
-          <button id="btnStakeSetMaxTerm" type="button" class="btn-secondary">Set Max Term</button>
+          <button id="btnStakeSetMaxTerm" type="button" class="btn-secondary">Max term</button>
         </div>
         <div id="stakeDatePreview" class="muted"></div>
       </div>
-    </div>
-    <br>
-    <div class="mint-actions" id="stakeActions">
-      <button id="startStakeBtn" class="btn-mint">Stake XEN</button>
-      <div id="stakeConnectHint" class="muted mint-inline-hint">Connect your wallet to stake.</div>
     </div>
 
     <!-- Stake XENFT controls (hidden by default; shown when Action=Stake XENFT) -->
@@ -601,7 +652,7 @@
         <label for="stakeXenftAmount">Amount (XEN)</label>
         <div class="mint-inline-row">
           <input type="number" id="stakeXenftAmount" placeholder="e.g. 1000000" min="0" step="1" class="mint-input" />
-          <button id="btnStakeXenftGetBalance" type="button" class="btn-secondary">Get Balance</button>
+          <button id="btnStakeXenftGetBalance" type="button" class="btn-secondary">Max</button>
         </div>
         <div id="stakeXenftPercentOptions" class="muted mint-inline-hint">
           Use:
@@ -631,68 +682,76 @@
             spellcheck="false"
             value="1"
           />
-          <button id="btnStakeXenftSetMaxTerm" type="button" class="btn-secondary">Set Max Term</button>
+          <button id="btnStakeXenftSetMaxTerm" type="button" class="btn-secondary">Max term</button>
         </div>
         <div id="stakeXenftDatePreview" class="muted"></div>
       </div>
     </div>
 
-    <div id="stakeXenftActions" class="mint-actions">
-      <button id="startStakeXenftBtn" class="btn-mint">Mint Stake XENFT</button>
-      <div id="stakeXenftConnectHint" class="muted mint-inline-hint">Connect your wallet to mint.</div>
+      <section id="stakeCalculator" class="stake-calculator" aria-label="Estimated stake returns">
+        <div class="stake-calculator-metrics">
+          <div class="stake-calculator-metric"><span>Current APY</span><strong id="stakeCalcApy">—</strong></div>
+          <div class="stake-calculator-metric"><span>Term return</span><strong id="stakeCalcRoi">—</strong></div>
+          <div class="stake-calculator-metric"><span>Yield value</span><strong id="stakeCalcYieldValue">—</strong></div>
+        </div>
+        <div id="stakeCalcApyDrop" class="stake-calculator-note"></div>
+      </section>
+    </section>
+    <aside class="mint-preview-panel" aria-labelledby="mintPreviewTitle">
+      <div class="mint-summary-header"><h3 id="mintPreviewTitle">Summary</h3><span id="mintPreviewSignatures"></span></div>
+      <div class="mint-outcome-hero"><small id="mintPreviewKicker">You are preparing to mint</small><strong id="mintPreviewOutcome">1 Cointool VMU</strong><span id="mintPreviewSubline">Choose a term to see the maturity date.</span></div>
+      <dl class="mint-preview-list">
+        <div><dt>Maturity</dt><dd id="mintPreviewMaturity">-</dd></div>
+        <div><dt id="mintPreviewAmountLabel">Commitment</dt><dd id="mintPreviewAmount">No XEN required</dd></div>
+        <div><dt id="mintPreviewGasLabel">Network fee</dt><dd id="mintPreviewGas">Connect wallet to estimate</dd></div>
+        <div><dt>Approval</dt><dd id="mintPreviewApproval">Not required</dd></div>
+      </dl>
+      <section id="mintTransactionPanel" hidden aria-label="Transaction progress">
+        <ol id="mintTransactionSteps" class="mint-transaction-steps">
+          <li data-step="validate">Details</li>
+          <li data-step="estimate">Fee</li>
+          <li data-step="approve">Approve</li>
+          <li data-step="submit">Sign</li>
+          <li data-step="confirm">Confirm</li>
+        </ol>
+        <div id="mintTransactionMessage" role="status"></div>
+      </section>
+      <div id="mintValidationSummary" class="mint-validation-summary" role="status">Complete the fields below to continue.</div>
+      <button id="mintEstimateRetry" type="button" class="btn-secondary mint-estimate-retry">Retry gas estimate</button>
+      <div class="mint-actions" id="mintActions">
+        <button id="startMintBtn" class="btn-mint">Review mint</button>
+      </div>
+      <div class="mint-actions" id="stakeActions">
+        <button id="startStakeBtn" class="btn-mint">Review stake</button>
+      </div>
+      <div id="stakeXenftActions" class="mint-actions">
+        <button id="startStakeXenftBtn" class="btn-mint">Review Stake XENFT</button>
+      </div>
+    </aside>
     </div>
 
-    <section id="stakeCalculator" class="stake-calculator" aria-live="polite">
-      <div class="stake-calculator-header">
-        <h3>XEN Stake Calculator</h3>
-        <span id="stakeCalcMode" class="stake-calculator-mode">Stake XEN</span>
-      </div>
-      <div class="stake-calculator-metrics">
-        <div class="stake-calculator-metric">
-          <span>Yield</span>
-          <strong id="stakeCalcYield">0 XEN</strong>
-        </div>
-        <div class="stake-calculator-metric">
-          <span>Yield Value</span>
-          <strong id="stakeCalcYieldValue">-</strong>
-        </div>
-        <div class="stake-calculator-metric">
-          <span>ROI</span>
-          <strong id="stakeCalcRoi">0.00%</strong>
-        </div>
-      </div>
-      <div class="stake-calculator-details">
-        <div>
-          <span>Selected Blockchain</span>
-          <strong id="stakeCalcChain">Ethereum</strong>
-        </div>
-        <div>
-          <span>Stake Duration (1-1,000 days)</span>
-          <strong><span id="stakeCalcTerm">1</span> days</strong>
-        </div>
-        <div>
-          <span>End Date</span>
-          <strong id="stakeCalcEndDate">-</strong>
-        </div>
-        <div>
-          <span>Amount of XEN to Stake</span>
-          <strong id="stakeCalcAmount">0 XEN</strong>
-        </div>
-        <div>
-          <span>Value</span>
-          <strong id="stakeCalcAmountValue">-</strong>
-        </div>
-        <div>
-          <span>APY (2-20%)</span>
-          <strong id="stakeCalcApy">-</strong>
-        </div>
-      </div>
-      <div id="stakeCalcApyDrop" class="stake-calculator-note"></div>
-    </section>
+    <dialog id="txHistory" class="mint-review-dialog" aria-labelledby="txHistoryTitle">
+      <form method="dialog">
+        <div class="mint-review-header"><h3 id="txHistoryTitle">Recent transactions</h3><button class="mint-dialog-close" aria-label="Close history">×</button></div>
+        <small id="txHistoryScope"></small>
+        <ol id="txHistoryRows"></ol>
+        <button type="button" id="txHistoryClear" class="chip">Clear finished entries</button>
+      </form>
+    </dialog>
+    <dialog id="mintReviewDialog" class="mint-review-dialog" aria-labelledby="mintReviewTitle">
+      <form method="dialog">
+        <div class="mint-review-header"><div><p class="mint-eyebrow">Final review</p><h3 id="mintReviewTitle">Review transaction</h3></div><button value="cancel" class="mint-dialog-close" aria-label="Close review">×</button></div>
+        <div id="mintReviewWarning" class="mint-review-warning"></div>
+        <dl id="mintReviewDetails" class="mint-preview-list"></dl>
+        <label class="mint-review-check"><input id="mintReviewAcknowledge" type="checkbox"> <span>I reviewed the network, values, estimated cost, and irreversible effects.</span></label>
+        <div class="mint-review-actions"><button value="cancel" class="btn-secondary">Go back</button><button id="mintReviewConfirm" value="confirm" class="btn-mint" disabled>Confirm in wallet</button></div>
+      </form>
+    </dialog>
   </section>
 
   <!-- XEN Stats Tab -->
   <section id="tab-xen" class="tab-panel" role="tabpanel" aria-labelledby="tab-button-xen">
+    <div id="xenLoading" role="status">Loading XEN data…</div>
     <div class="xen-page">
       <!-- Header with refresh button -->
       <div class="xen-page-header">
@@ -857,7 +916,7 @@
         <div class="field required" id="field-ethAddress">
           <label for="ethAddress">Wallet Addresses (one per line)</label>
           <div class="input-with-toggle">
-            <textarea id="ethAddress" rows="4" placeholder="0x...abc&#10;0x...def" required></textarea>
+            <textarea id="ethAddress" autocomplete="off" wrap="off" rows="4" placeholder="0x...abc&#10;0x...def" required></textarea>
             <div class="reveal-row">
               <button type="button" id="toggleEthAddressMask" class="reveal-btn" aria-label="Mask addresses" title="Mask">
                 <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M2.1 3.51L3.51 2.1l18.39 18.39-1.41 1.41-3.06-3.06A11.33 11.33 0 0112 20c-6 0-10-5.33-10-8 0-1.13 1.02-3.08 3.06-4.89L2.1 3.51zM7.5 8.91A7.6 7.6 0 004 12c0 1.2 3 6 8 6 1.63 0 3.09-.42 4.35-1.13l-1.8-1.8A4 4 0 018 12c0-.43.07-.85.2-1.24l-.7-.7zM12 6c6 0 10 5.33 10 8 0 .84-.48 2-1.42 3.22l-1.43-1.43c.51-.77.85-1.48.85-1.79 0-1.2-3-6-8-6-1.03 0-2 .2-2.89.56l-1.5-1.5C9.11 6.39 10.51 6 12 6zm0 4a2 2 0 011.73 3l-2.73-2.73c.29-.17.62-.27 1-.27z"/></svg>
@@ -886,11 +945,34 @@
         </div>
         <div class="field" id="field-customRPC">
           <label for="customRPC">Custom ETH RPCs (one per line, optional)</label>
-          <textarea id="customRPC" rows="4" placeholder="Leave empty to use default RPCs"></textarea>
+          <textarea id="customRPC" autocomplete="off" wrap="off" rows="4" placeholder="Leave empty to use default RPCs"></textarea>
           <div class="button-row settings-row-top">
             <button id="importRpcBtn" type="button">Find Active RPCs (by latency)</button>
           </div>
           <div id="importRpcStatus" class="settings-status" aria-live="polite"></div>
+          <div class="rpc-health">
+            <label><input type="checkbox" id="rpcAutoRefresh"> Find fastest RPCs on page load</label>
+            <label>Move RPCs to Not working after
+              <input id="rpcFailureLimit" type="number" min="1" max="99" step="1" value="3" aria-label="Consecutive failed scans">
+              consecutive failed scans
+            </label>
+            <small>Each scan checks the network and latest block once per RPC. A successful check resets the count.</small>
+            <div id="rpcWarnings" role="status"></div>
+            <details id="rpcOverview">
+              <summary>RPC health</summary>
+              <small>Reliability is the share of successful network and block checks. Manual checks don’t change the failed scan count.</small>
+              <button id="rpcCheck" type="button" class="chip">Check now</button>
+              <div id="rpcCheckStatus" role="status"></div>
+              <table>
+                <thead><tr><th>Endpoint</th><th>Latency</th><th>Failures</th><th>Reliability</th></tr></thead>
+                <tbody id="rpcStats"></tbody>
+              </table>
+            </details>
+            <details id="rpcInactive" hidden>
+              <summary>Not working (<span id="rpcInactiveCount"></span>)</summary>
+              <div id="rpcInactiveList"></div>
+            </details>
+          </div>
           <small class="error-message">Invalid RPC format. URLs must start with http or https.</small>
         </div>
       </div>
@@ -934,7 +1016,7 @@
             <input type="checkbox" id="autoRescanEnabled" />
             <span>Auto-rescan after successful transaction</span>
           </label>
-          <small>Automatically trigger rescan after claim/mint operations complete</small>
+          <small>Scan the affected mint or stake type after confirmation on the current network. Approvals are skipped.</small>
         </div>
         <div class="field" id="field-autoRescanDelay">
           <label for="autoRescanDelay">Auto-Rescan Delay (seconds)</label>
@@ -1363,83 +1445,6 @@
 </script>
 
 <script>
-  (function() {
-    function normalizeSettingsListValue(value, type) {
-      if (!value || typeof value !== 'string') return '';
-      var raw = value.replace(/\r\n?/g, '\n').replace(/\\n/g, '\n').trim();
-      if (!raw) return '';
-
-      if (type === 'address') {
-        var addressPattern = /0x[a-fA-F0-9]{40}/g;
-        var addressMatches = raw.match(addressPattern);
-        var addressLeftovers = raw.replace(addressPattern, '').replace(/[\s,;\n]+/g, '');
-        if (addressMatches && addressMatches.length && !addressLeftovers) {
-          return addressMatches.join('\n');
-        }
-      }
-
-      if (type === 'rpc') {
-        var urlPattern = /https?:\/\/[^\s]+?(?=https?:\/\/|[\s,;]+|$)/g;
-        var urlMatches = raw.match(urlPattern);
-        var urlLeftovers = raw.replace(urlPattern, '').replace(/[\s,;\n]+/g, '');
-        if (urlMatches && urlMatches.length && !urlLeftovers) {
-          return urlMatches.join('\n');
-        }
-      }
-
-      return raw.split(/[\n,;]+/).map(function(s) {
-        return s.trim();
-      }).filter(Boolean).join('\n');
-    }
-
-    function installSettingsTextareaGuard(id, type) {
-      var el = document.getElementById(id);
-      var descriptor = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
-      if (!el || !descriptor || el.dataset.settingsTextareaGuard === '1') return;
-
-      Object.defineProperty(el, 'value', {
-        configurable: true,
-        enumerable: true,
-        get: function() {
-          return descriptor.get.call(this);
-        },
-        set: function(nextValue) {
-          descriptor.set.call(this, normalizeSettingsListValue(String(nextValue || ''), type));
-        }
-      });
-
-      el.dataset.settingsTextareaGuard = '1';
-      el.value = el.value;
-      el.addEventListener('input', function() {
-        var normalized = normalizeSettingsListValue(el.value, type);
-        if (normalized && normalized !== el.value) el.value = normalized;
-      });
-    }
-
-    function normalizeSettingsTextareasEarly() {
-      installSettingsTextareaGuard('ethAddress', 'address');
-      installSettingsTextareaGuard('customRPC', 'rpc');
-      ['ethAddress', 'customRPC'].forEach(function(id) {
-        var el = document.getElementById(id);
-        if (el) el.value = el.value;
-      });
-    }
-
-    window.normalizeSettingsListValue = normalizeSettingsListValue;
-    window.normalizeSettingsTextareasEarly = normalizeSettingsTextareasEarly;
-    normalizeSettingsTextareasEarly();
-    document.addEventListener('DOMContentLoaded', normalizeSettingsTextareasEarly);
-    document.addEventListener('click', function(event) {
-      if (!event.target || !event.target.closest('[data-target="tab-settings"]')) return;
-      normalizeSettingsTextareasEarly();
-      requestAnimationFrame(normalizeSettingsTextareasEarly);
-      setTimeout(normalizeSettingsTextareasEarly, 0);
-      setTimeout(normalizeSettingsTextareasEarly, 100);
-    }, true);
-  })();
-</script>
-
-<script>
   // Static-host safe route helpers used by legacy non-module scripts.
   (function() {
     function getAppRootUrl() {
@@ -1488,6 +1493,7 @@
 
 <!-- New Data and Blockchain Modules -->
 <script type="module" src="./js/blockchain/web3Utils.js?v=PLACEHOLDER"></script>
+<script type="module" src="./js/blockchain/rpcHealth.js?v=PLACEHOLDER"></script>
 <script type="module" src="./js/data/indexedDbUtils.js?v=PLACEHOLDER"></script>
 <script type="module" src="./js/data/apiUtils.js?v=PLACEHOLDER"></script>
 <script src="./js/utils/explorerApiClient.js?v=PLACEHOLDER"></script>
@@ -1495,6 +1501,7 @@
 <!-- Auto-Rescan Manager -->
 <script src="./js/utils/autoRescanManager.js?v=PLACEHOLDER"></script>
 <script src="./js/utils/transactionHelper.js?v=PLACEHOLDER"></script>
+<script src="./js/ui/transactionHistory.js?v=PLACEHOLDER"></script>
 
 <!-- Toast notification system now provided by js/ui/toastManager.js module -->
 
@@ -1649,6 +1656,7 @@
 <script src="./ABI/cointool-ABI.js?v=PLACEHOLDER"></script>
 
 <!-- Existing JavaScript files (order matters) -->
+  <script src="./js/utils/xenRewards.js?v=PLACEHOLDER"></script>
   <script src="./js/mint_flows.js?v=PLACEHOLDER"></script>
   <script src="./js/utils/performanceMonitor.js?v=PLACEHOLDER"></script>
   <script src="./js/utils/workerClient.js?v=PLACEHOLDER"></script>
@@ -1664,9 +1672,9 @@
 <script src="./js/unified_view.js?v=PLACEHOLDER"></script>
 <script src="./js/main_app.js?v=PLACEHOLDER"></script>
 <script src="./js/xen-breakdown.js?v=PLACEHOLDER"></script>
-<script src="./js/xen_page.js?v=PLACEHOLDER"></script>
+
 <!-- Markdown parser for About tab -->
-<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+
 
 <!-- Auto-update deployment version in footer -->
 <script>

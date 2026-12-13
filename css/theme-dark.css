@@ -114,6 +114,29 @@ body.dark-mode .flatpickr-day.nextMonthDay {
   opacity: 0.5;
 }
 
+body.dark-mode .wenxen-calendar-badge {
+  background: #4da3ff;
+  color: #07111f;
+}
+
+body.dark-mode .mint-choice-card,
+body.dark-mode .mint-platform-card,
+body.dark-mode .mint-preview-panel,
+body.dark-mode .mint-readiness,
+body.dark-mode .mint-transaction-panel,
+body.dark-mode .mint-review-dialog {
+  background: var(--panel, #111827);
+}
+
+body.dark-mode #tab-mint {
+  --mint-blue: #8abaff;
+  --mint-good: #6ee7b7;
+  --mint-warn: #fcd34d;
+  --mint-error: #fca5a5;
+}
+
+body.dark-mode .mint-review-warning { color: #fcd34d; }
+
 body.dark-mode .flatpickr-months .flatpickr-month {
   color: var(--btn-fg, #e5e7eb);
 }
@@ -163,19 +186,16 @@ body.dark-mode .chip-ghost {
   border-color: #666
 }
 body.dark-mode #progressContainer {
-  background: #0f172a;            /* deep slate */
-  border-color: #334155;          /* slate-600 */
-  color: #e5e7eb;                 /* slate-200 */
-}
-body.dark-mode #progressContainer #scanTypeLine {
- color: #e5e7eb; 
-}
-body.dark-mode #progressContainer #etrText {
+  --scan-panel: #0f172a;
+  --scan-border: #334155;
+  --scan-track: #283548;
+  --scan-fetch: #93c5fd;
+  --scan-process: #5eead4;
+  --scan-verify: #c4b5fd;
+  --scan-retry: #fcd34d;
+  --scan-complete: #86efac;
+  --scan-source: #cbd5e1;
   color: #e5e7eb;
-}
-body.dark-mode #tokenProgressBar {
-  background: #1f2937;
-  color: #93c5fd; /* progress fill color in some browsers */
 }
 body.dark-mode .chip {
   background-color: #444;
@@ -246,25 +266,6 @@ body.dark-mode .modal-close-btn:hover {
   background: rgba(255, 0, 0, 0.2);
   border-color: rgba(255, 0, 0, 0.4);
   color: #ff6b6b;
-}
-/* Ensure ALL elements inside progressContainer have matching background */
-body.dark-mode #progressContainer * {
-  background: #0f172a !important; /* force same as progressContainer */
-}
-body.dark-mode #tokenProgressText,
-body.dark-mode #addressProgressText,
-body.dark-mode #addressProgressContainer,
-body.dark-mode #tokenProgressContainer,
-body.dark-mode #scanTypeLine,
-body.dark-mode #etrText,
-body.dark-mode #rpcStatus {
-  background: #0f172a !important; /* same as progressContainer */
-}
-/* Remove borders from progress text elements */
-body.dark-mode #tokenProgressText,
-body.dark-mode #addressProgressText,
-body.dark-mode #rpcStatus {
-  border: none !important;
 }
 body.dark-mode .gas-note {
   color: #aaa
@@ -443,6 +444,12 @@ body.dark-mode .btn-mint:hover {
   border-color: #6b7280; /* slate-500 */
   color: #f9fafb; /* slate-50 */
 }
+body.dark-mode #tab-mint .btn-mint {
+  background: #4da3ff;
+  color: #07111f;
+  border-color: #4da3ff;
+}
+body.dark-mode #tab-mint .btn-mint:hover { background: #7cbbff; border-color: #7cbbff; color: #07111f; }
 body.dark-mode .split-scan {
   border-color: var(--border, #374151);
 }

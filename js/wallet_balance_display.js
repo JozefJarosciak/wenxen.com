@@ -186,32 +186,15 @@ async function fetchNativeTokenPrice() {
   return price;
 }
 
+window.fetchNativeTokenPrice = fetchNativeTokenPrice;
+
 // Get XEN price from localStorage (already cached by settings)
 function getXenPrice() {
   try {
     const currentChain = window.chainManager?.getCurrentChain() || 'ETHEREUM';
     const chainPrefix = currentChain + '_';
 
-    // Try chain-specific key first, then fallback to global
-    let priceStr = localStorage.getItem(chainPrefix + 'xenPrice');
-    walletBalanceLog(`[WALLET-BALANCE] Looking for XEN price with key: ${chainPrefix}xenPrice, found:`, priceStr);
-
-    if (!priceStr) {
-      priceStr = localStorage.getItem('xenPrice');
-      walletBalanceLog(`[WALLET-BALANCE] Fallback to xenPrice key, found:`, priceStr);
-    }
-
-    // Also try xenUsdPrice which might be used by main app
-    if (!priceStr) {
-      priceStr = localStorage.getItem(chainPrefix + 'xenUsdPrice');
-      walletBalanceLog(`[WALLET-BALANCE] Trying ${chainPrefix}xenUsdPrice, found:`, priceStr);
-    }
-
-    if (!priceStr) {
-      priceStr = localStorage.getItem('xenUsdPrice');
-      walletBalanceLog(`[WALLET-BALANCE] Trying xenUsdPrice, found:`, priceStr);
-    }
-
+    const priceStr = localStorage.getItem(chainPrefix + 'xenPrice');
     const price = parseFloat(priceStr) || 0;
     walletBalanceLog(`[WALLET-BALANCE] Final XEN price for ${currentChain}:`, price);
     return price;
@@ -249,7 +232,7 @@ async function fetchNativeBalance(address) {
     return balance; // wei string
   } catch (error) {
     console.warn('[WALLET-BALANCE] Failed to fetch native balance:', error);
-    return '0';
+    return null;
   }
 }
 
@@ -281,7 +264,7 @@ async function fetchXenBalance(address) {
     return balance; // wei string
   } catch (error) {
     console.warn('[WALLET-BALANCE] Failed to fetch XEN balance:', error);
-    return '0';
+    return null;
   }
 }
 
@@ -340,7 +323,12 @@ function calculateUSD(weiString, priceUSD) {
 }
 
 // Update wallet balance display
+let balanceRequest = 0;
 async function updateWalletBalanceDisplay() {
+  const request = ++balanceRequest;
+  const account = window.connectedAccount;
+  const stamp = document.getElementById('balanceTime');
+  stamp.textContent = '';
   walletBalanceLog('[WALLET-BALANCE] === updateWalletBalanceDisplay called ===');
 
   const card = document.getElementById('walletBalanceCard');
@@ -349,6 +337,7 @@ async function updateWalletBalanceDisplay() {
   const nativeUsd = document.getElementById('nativeTokenUsd');
   const xenBalance = document.getElementById('xenTokenBalance');
   const xenUsd = document.getElementById('xenTokenUsd');
+  const refreshBtn = document.getElementById('refreshBalancesBtn');
 
   walletBalanceLog('[WALLET-BALANCE] DOM Elements:', {
     card: !!card,
@@ -371,7 +360,7 @@ async function updateWalletBalanceDisplay() {
     ethereum: !!window.ethereum
   });
 
-  if (!window.connectedAccount) {
+  if (!account || !document.getElementById('tab-mint').classList.contains('active')) {
     walletBalanceLog('[WALLET-BALANCE] No wallet connected, hiding card');
     card.style.display = 'none';
     return;
@@ -380,6 +369,10 @@ async function updateWalletBalanceDisplay() {
   // Show card
   walletBalanceLog('[WALLET-BALANCE] Wallet connected! Showing card...');
   card.style.display = 'block';
+  if (refreshBtn) {
+    refreshBtn.disabled = true;
+    refreshBtn.setAttribute('aria-busy', 'true');
+  }
 
   // Update native token label based on current chain
   const currentChain = window.chainManager?.getCurrentChain() || 'ETHEREUM';
@@ -397,36 +390,47 @@ async function updateWalletBalanceDisplay() {
   try {
     walletBalanceLog('[WALLET-BALANCE] Fetching prices...');
     // Fetch prices
-    const [nativePrice, xenPrice] = await Promise.all([
+    const [nativePrice, nativeBal, xenBal] = await Promise.all([
       fetchNativeTokenPrice(),
-      Promise.resolve(getXenPrice())
+      fetchNativeBalance(account), fetchXenBalance(account)
     ]);
-    walletBalanceLog('[WALLET-BALANCE] Prices fetched:', { nativePrice, xenPrice });
+    if (request !== balanceRequest || window.connectedAccount !== account ||
+        currentChain !== window.chainManager?.getCurrentChain()) return;
+    const xenPrice = getXenPrice();
+    const time = ts => {
+      if (!ts) return '—';
+      const date = new Date(ts);
+      return date.toDateString() === new Date().toDateString()
+        ? date.toTimeString().slice(0, 5) : date.toLocaleDateString();
+    };
+    const xenTime = Number(localStorage.getItem(currentChain + '_xenPriceTime'));
+    stamp.textContent = nativeBal == null || xenBal == null ? 'Balance unavailable' : 'Balances ' + time(Date.now());
+    if (xenPrice || nativePrice) stamp.textContent += ' · Prices';
+    if (xenPrice) stamp.textContent += ' XEN ' + time(xenTime);
+    if (nativePrice && nativePriceCache.chain === currentChain) {
+      stamp.textContent += ' · ' + currencySymbol + ' ' + time(nativePriceCache.timestamp);
+    }
 
-    walletBalanceLog('[WALLET-BALANCE] Fetching balances for:', window.connectedAccount);
-    // Fetch balances
-    const [nativeBal, xenBal] = await Promise.all([
-      fetchNativeBalance(window.connectedAccount),
-      fetchXenBalance(window.connectedAccount)
-    ]);
-    walletBalanceLog('[WALLET-BALANCE] Balances fetched (wei):', { nativeBal, xenBal });
+    stamp.title = 'Balances checked ' + new Date().toLocaleString() +
+      (xenTime ? '\nXEN price ' + new Date(xenTime).toLocaleString() : '') +
+      (nativePrice && nativePriceCache.chain === currentChain ? '\n' + currencySymbol + ' price ' + new Date(nativePriceCache.timestamp).toLocaleString() : '');
 
     // Update native token display
     if (nativeBalance) {
-      nativeBalance.textContent = formatBalance(nativeBal, 4);
+      nativeBalance.textContent = nativeBal == null ? "—" : formatBalance(nativeBal, 4);
     }
     if (nativeUsd) {
       const nativeUsdValue = calculateUSD(nativeBal, nativePrice);
-      nativeUsd.textContent = formatUSD(nativeUsdValue);
+      nativeUsd.textContent = nativeBal == null ? "" : nativePrice > 0 ? formatUSD(nativeUsdValue) : 'Price unavailable';
     }
 
     // Update XEN display
     if (xenBalance) {
-      xenBalance.textContent = formatBalance(xenBal, 2);
+      xenBalance.textContent = xenBal == null ? "—" : formatBalance(xenBal, 2);
     }
     if (xenUsd) {
       const xenUsdValue = calculateUSD(xenBal, xenPrice);
-      xenUsd.textContent = formatUSD(xenUsdValue);
+      xenUsd.textContent = xenBal == null ? "" : xenPrice > 0 ? formatUSD(xenUsdValue) : 'Price unavailable';
     }
 
     walletBalanceLog('[WALLET-BALANCE] Updated:', {
@@ -436,9 +440,15 @@ async function updateWalletBalanceDisplay() {
       xenUSD: formatUSD(calculateUSD(xenBal, xenPrice))
     });
   } catch (error) {
+    if (request !== balanceRequest || window.connectedAccount !== account) return;
     console.error('[WALLET-BALANCE] Error updating display:', error);
     if (nativeBalance) nativeBalance.textContent = 'Error';
     if (xenBalance) xenBalance.textContent = 'Error';
+  } finally {
+    if (request === balanceRequest && refreshBtn) {
+      refreshBtn.disabled = false;
+      refreshBtn.setAttribute('aria-busy', 'false');
+    }
   }
 }
 

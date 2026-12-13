@@ -2,6 +2,14 @@
 // This module provides a simple wrapper for blockchain transactions with automatic rescan
 
 (function() {
+  function emitTransactionState(state, detail = {}) {
+    try {
+      window.dispatchEvent(new CustomEvent('wenxen:transaction-state', {
+        detail: { state, ...detail }
+      }));
+    } catch (_) {}
+  }
+
   function normalizeSubmittedTx(tx, hash = '') {
     if (typeof tx === 'string') {
       return {
@@ -62,43 +70,41 @@
     });
   }
 
-  // Helper to execute transaction with auto-rescan
-  async function executeWithAutoRescan(txPromise, txType, tokenId) {
+  // Return the hash promptly for batch claims, but track the receipt separately.
+  async function executeWithAutoRescan(txPromise, txType, tokenId, mode) {
+    const chain = window.chainManager?.getCurrentChain();
+    const account = window.connectedAccount;
+    const detail = { txType, tokenId, chain, account, mode };
+    const receipt = Promise.resolve(txPromise);
+    // The wallet may reject before emitting any Web3 event.
+    receipt.catch(() => {});
+    let tx;
     try {
-      const tx = await waitForTransactionSubmission(txPromise);
-      const txHash = tx?.transactionHash || tx?.hash;
-      
-      // Show toast if available
-      if (typeof showToast === 'function') {
-        const message = txHash
-          ? (tokenId
-            ? `${txType} #${tokenId} submitted: ${txHash}`
-            : `${txType} submitted: ${txHash}`)
-          : `${txType} submitted`;
-        showToast(message, "success");
-      }
-      
-      // Schedule auto-rescan if manager is available
-      if (window.autoRescanManager && window.autoRescanManager.scheduleRescan) {
-        window.autoRescanManager.scheduleRescan(txType, txHash);
-      } else {
-        // Fallback: manual rescan after 6 seconds
-        setTimeout(() => {
-          const scanBtn = document.getElementById('scanBtn');
-          if (scanBtn && !scanBtn.disabled && !scanBtn.hasAttribute('aria-busy')) {
-            console.log('[Transaction Helper] Triggering rescan after', txType);
-            scanBtn.click();
-          }
-        }, 6000);
-      }
-      
-      return tx;
-    } catch (err) {
-      console.error(`[Transaction Helper] ${txType} failed:`, err);
-      throw err;
+      tx = await waitForTransactionSubmission(txPromise);
+      detail.txHash = tx?.transactionHash || tx?.hash;
+      if (!detail.txHash) throw new Error('Missing transaction hash.');
+    } catch (error) {
+      emitTransactionState('failed', { ...detail, error });
+      throw error;
     }
+    emitTransactionState('submitted', detail);
+    receipt.then(result => {
+      const status = result?.status;
+      if (status == null) return;
+      if (!isConfirmed(result)) {
+        emitTransactionState('failed', { ...detail, receipt: result });
+        return;
+      }
+      emitTransactionState('confirmed', { ...detail, receipt: result });
+      if (mode) window.autoRescanManager?.scheduleRescan(mode, detail.txHash, chain);
+    }, error => emitTransactionState(error?.receipt ? 'failed' : 'unverified', { ...detail, error }));
+    return tx;
   }
-  
+
+  function isConfirmed(receipt) {
+    return receipt?.status === true || Number(receipt?.status) === 1;
+  }
+
   // Simplified wrapper for common transaction patterns
   function wrapTx(txFunction) {
     return async function(...args) {
@@ -117,6 +123,7 @@
   // Global helper for easy integration
   window.txHelper = {
     execute: executeWithAutoRescan,
+    isConfirmed,
     wrap: wrapTx
   };
   

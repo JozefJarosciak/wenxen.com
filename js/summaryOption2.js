@@ -8,6 +8,32 @@ window.summaryOption2 = {
     return !!window.__wenxenInitialDataLoading && !window.__wenxenUnifiedDataReady;
   },
 
+  getLoadingProgress() {
+    const state = window.__wenxenLocalLoadProgress || {};
+    const percent = Math.max(0, Math.min(100, Number(state.percent) || 0));
+    return {
+      percent,
+      label: String(state.label || 'Loading local data...')
+    };
+  },
+
+  updateLoadingProgress(percent, label) {
+    const nextPercent = Math.max(0, Math.min(100, Number(percent) || 0));
+    window.__wenxenLocalLoadProgress = {
+      percent: nextPercent,
+      label: String(label || 'Loading local data...')
+    };
+
+    const progressBar = document.getElementById('summaryLoadingProgressBar');
+    const progressText = document.getElementById('summaryLoadingProgressText');
+    const progressWrap = document.getElementById('summaryLoadingProgress');
+    if (progressBar) progressBar.style.width = `${nextPercent}%`;
+    if (progressText) progressText.textContent = window.__wenxenLocalLoadProgress.label;
+    const percentText = document.getElementById('summaryLoadingPercent');
+    if (percentText) percentText.textContent = `${Math.round(nextPercent)}%`;
+    if (progressWrap) progressWrap.setAttribute('aria-valuenow', String(Math.round(nextPercent)));
+  },
+
   requestRefresh() {
     if (this._refreshQueued) return;
     this._refreshQueued = true;
@@ -177,14 +203,25 @@ window.summaryOption2 = {
     tbody.innerHTML = '';
 
     if (this.isDataLoading()) {
+      const loading = this.getLoadingProgress();
       const row = document.createElement('tr');
       row.className = 'summary-loading-row';
       row.innerHTML = `
         <td colspan="7" class="summary-loading-cell">
-          Loading local data...
+          <div class="summary-loading-content">
+            <div class="summary-loading-text">
+              <span id="summaryLoadingProgressText"></span>
+              <strong id="summaryLoadingPercent"></strong>
+            </div>
+            <div id="summaryLoadingProgress" class="summary-loading-progress" role="progressbar" aria-label="Local data loading progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(loading.percent)}">
+              <div id="summaryLoadingProgressBar" class="summary-loading-progress-bar" style="width: ${loading.percent}%"></div>
+            </div>
+            <div id="summaryLoadingElapsed"></div>
+          </div>
         </td>
       `;
       tbody.appendChild(row);
+      this.updateLoadingProgress(loading.percent, loading.label);
       return;
     }
 

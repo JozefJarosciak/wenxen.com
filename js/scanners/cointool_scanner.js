@@ -267,6 +267,63 @@
     });
   }
 
+  async function readStoredProxies(db, owner, ui) {
+    const signal = ui?.scanSignal;
+    signal?.throwIfAborted();
+    const proxiesById = new Map();
+    const groups = new Map();
+    const tx = db.transaction('proxies', 'readonly');
+    const store = tx.objectStore('proxies');
+    const byOwner = store.index('byOwner');
+    const read = request => new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const abort = () => tx.abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    try {
+      ui?.setStage('verifying', 'Counting stored proxies');
+      const total = await read(byOwner.count(owner));
+      const report = () => ui?.setStage('verifying', 'Reading stored proxies', proxiesById.size, total, 'records loaded');
+      report();
+      const collect = rows => {
+        for (const row of rows) {
+          const salt = normalizeSaltHex(row.Salt);
+          if (!groups.has(salt)) groups.set(salt, { max: 0, rows: [] });
+          const group = groups.get(salt);
+          if (Number(row.Index) > group.max) group.max = Number(row.Index);
+          group.rows.push(row);
+          proxiesById.set(row.id, row);
+        }
+        report();
+      };
+
+      // makeProxyId prefixes each key with the owner. Page by primary key
+      // because the byOwner index has the same key for every matching row.
+      const prefix = owner + '-';
+      const upper = prefix + '\uffff';
+      const batchSize = 5000;
+      let range = IDBKeyRange.bound(prefix, upper);
+      while (proxiesById.size < total) {
+        signal?.throwIfAborted();
+        const rows = await read(store.getAll(range, batchSize));
+        if (!rows.length || rows.some(row => row.Owner !== owner)) break;
+        collect(rows);
+        if (rows.length < batchSize) break;
+        range = IDBKeyRange.bound(rows[rows.length - 1].id, upper, true);
+      }
+      // Imported databases can contain IDs without the owner prefix.
+      if (proxiesById.size !== total) {
+        proxiesById.clear();
+        groups.clear();
+        collect(await read(byOwner.getAll(owner)));
+      }
+      return { proxiesById, groups };
+    } finally {
+      signal?.removeEventListener('abort', abort);
+    }
+  }
+
   function getProxyById(db, id) {
     return new Promise((resolve, reject) => {
       try {
@@ -280,10 +337,11 @@
 
   // Bulk write — caps each transaction to TX_BATCH puts to avoid
   // TransactionInactiveError on huge writes.
-  async function bulkPutProxies(db, records) {
+  async function bulkPutProxies(db, records, signal) {
     const TX_BATCH = 5000;
     if (Array.isArray(records) && records.length > 0) invalidateRenderCache();
     for (let i = 0; i < records.length; i += TX_BATCH) {
+      signal?.throwIfAborted();
       const slice = records.slice(i, i + TX_BATCH);
       await new Promise((resolve, reject) => {
         const tx = db.transaction('proxies', 'readwrite');
@@ -312,11 +370,12 @@
     const PAGE_SIZE = 10000;
     const MAX_DEPTH = 30; // safety net
 
+    ui?.scanSignal?.throwIfAborted();
     if (fromBlock > toBlock) return;
 
     let rows;
     if (window.explorerApiClient?.request) {
-      rows = await window.explorerApiClient.request({
+      rows = await ui.waitForScan(() => window.explorerApiClient.request({
         module: 'account',
         action: 'txlist',
         address,
@@ -325,13 +384,13 @@
         page: 1,
         offset: PAGE_SIZE,
         sort: 'asc'
-      }, etherscanApiKey, { timeoutMs: 60000 });
+      }, etherscanApiKey, { timeoutMs: 60000, signal: ui.scanSignal }));
     } else {
       const url = `https://api.etherscan.io/v2/api?chainid=${chainId}&module=account&action=txlist&address=${address}&startblock=${fromBlock}&endblock=${toBlock}&page=1&offset=${PAGE_SIZE}&sort=asc&apikey=${etherscanApiKey}`;
       const ctl = new AbortController();
       const t = setTimeout(() => ctl.abort(), 60000);
       try {
-        const res = await fetch(url, { signal: ctl.signal });
+        const res = await fetch(url, { signal: ui?.scanSignal ? AbortSignal.any([ctl.signal, ui.scanSignal]) : ctl.signal });
         clearTimeout(t);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
@@ -343,7 +402,7 @@
     }
 
     if (!Array.isArray(rows) || rows.length === 0) {
-      ui?.setStage?.(`Fetching ${address}: blocks ${fromBlock}-${toBlock} → 0 txs (${out.length} cointool so far)`, 0, 1);
+      ui?.setStage('fetching', 'Fetching transactions', null, null, `Blocks ${fromBlock}–${toBlock} · ${out.length} Cointool transactions found`);
       return;
     }
 
@@ -377,14 +436,14 @@
       // Recurse INCLUDING lastBlock so any txs there that didn't fit in
       // this page are fetched. Final dedupe is done by fetchAllCointoolTxs.
       console.log(`[COINTOOL] ${address}: blocks ${fromBlock}-${toBlock} hit 10K cap (lastBlock=${lastBlock}), recursing from ${lastBlock} (depth ${depth + 1}, cointool so far ${out.length})`);
-      ui?.setStage?.(`Fetching ${address}: blocks ${lastBlock}-${toBlock} (${out.length} cointool so far)`, 0, 1);
+      ui?.setStage('fetching', 'Fetching transactions', null, null, `Blocks ${lastBlock}–${toBlock} · ${out.length} Cointool transactions found`);
       await new Promise(r => setTimeout(r, 200));
       await fetchTxsInRange(address, etherscanApiKey, lastBlock, toBlock, out, ui, depth + 1);
       return;
     }
 
     console.log(`[COINTOOL] ${address}: blocks ${fromBlock}-${toBlock} → ${filtered.length}/${rows.length} cointool txs (total ${out.length})`);
-    ui?.setStage?.(`Fetching ${address}: blocks ${fromBlock}-${toBlock} (${out.length} cointool txs)`, 0, 1);
+    ui?.setStage('fetching', 'Fetching transactions', null, null, `Blocks ${fromBlock}–${toBlock} · ${out.length} Cointool transactions found`);
   }
 
   async function fetchAllCointoolTxs(address, etherscanApiKey, fromBlock, toBlock, ui) {
@@ -406,7 +465,7 @@
   // -----------------------------
 
   // Returns { kind, indices[], salt, dataHex, payloadKind } for a tx, or null.
-  function decodeCointoolTx(web3, tx, countersBySalt) {
+  function decodeCointoolTx(web3, tx) {
     const input = String(tx.input || '');
     if (!input.startsWith('0x') || input.length < 10) return null;
     const sel = input.slice(0, 10).toLowerCase();
@@ -427,10 +486,6 @@
         const indices = (decoded[0] || []).map(v => Number(v)).filter(Number.isFinite);
         const dataHex = decoded[1];
         const salt = normalizeSaltHex(decoded[2]);
-        if (indices.length > 0) {
-          const last = indices[indices.length - 1];
-          if (last > (countersBySalt.get(salt) || 0)) countersBySalt.set(salt, last);
-        }
         return { kind: 'create-at', indices, salt, dataHex, payloadKind: classifyInnerData(dataHex) };
       }
       if (sel === SEL_F || sel === getRemintSelector()) {
@@ -508,7 +563,8 @@
     }
   }
 
-  function createRpcPool(primaryWeb3) {
+  function createRpcPool(primaryWeb3, ui) {
+    const signal = ui?.scanSignal;
     const list = (window.chainManager?.getRPCEndpoints?.() || []).filter(Boolean);
     const seen = new Set();
     const rpcs = list.filter(u => {
@@ -592,15 +648,20 @@
     async function withEntry(attempts, op) {
       let lastErr;
       for (let i = 0; i < attempts; i++) {
+        signal?.throwIfAborted();
         const entry = pickEntry();
         if (!entry) throw lastErr || new Error('All RPCs banned/exhausted');
         const wait = entry.cooldownUntil - Date.now();
-        if (wait > 0) await new Promise(r => setTimeout(r, Math.min(wait, 5000)));
+        if (wait > 0) {
+          const cooldown = () => scanDelay(Math.min(wait, 5000));
+          await (signal ? ui.waitForScan(cooldown) : cooldown());
+        }
         try {
-          const res = await op(entry);
+          const res = ui ? await ui.withRpc(entry.web3, () => op(entry)) : await op(entry);
           recordSuccess(entry);
           return res;
         } catch (e) {
+          signal?.throwIfAborted();
           lastErr = e;
           recordFailure(entry, e);
         }
@@ -753,10 +814,12 @@
     const cointoolAddr = getCointoolAddress();
     const mintTopic = getCointoolMintTopic();
 
-    const pool = createRpcPool(web3);
+    const signal = ui?.scanSignal;
+    const pool = createRpcPool(web3, ui);
     console.log(`[COINTOOL] RPC pool initialized with ${pool.size()} endpoint(s)`);
 
     const deploymentBlock = window.chainManager?.getDeploymentBlock?.('COINTOOL') || window.chainManager?.getXenDeploymentBlock?.() || 15704871;
+    ui?.setStage('fetching', 'Reading latest block');
     const toBlock = await pool.getBlockNumber();
 
     // Honor the user's `rescanBlockDepth` setting (default 1000 blocks).
@@ -784,54 +847,51 @@
     }
 
     if (fromBlock > toBlock) {
+      ui?.setSource();
+      ui?.setStage('complete', 'No new blocks to scan');
       console.log(`[COINTOOL] ${address}: nothing to scan`);
       return { newOrUpdated: 0, total: 0 };
     }
 
-    ui?.setStage?.(`Scanning Cointool txs for ${address}`, 0, 1);
+    ui?.setStage('fetching', 'Fetching transactions');
+    ui?.setSource('Explorer', 'Etherscan');
 
     const txs = await fetchAllCointoolTxs(address, etherscanApiKey, fromBlock, toBlock, ui);
     if (txs.length === 0) {
+      ui?.setSource();
+      ui?.setStage('complete', 'No new Cointool transactions');
       await putScanState(db, ownerLc, { lastScannedBlock: toBlock, lastTransactionBlock: lastTxBlock });
       console.log(`[COINTOOL] ${address}: 0 cointool txs in range`);
       return { newOrUpdated: 0, total: 0 };
     }
-    ui?.setStage?.(`Loaded ${txs.length} Cointool txs; reading existing proxies...`, 0, txs.length);
+    ui?.setSource();
 
     // Seed per-salt counters from existing DB state, then verify against
     // on-chain map(user, salt). On-chain map is THE source of truth for
     // the next index a t() call will use — DB max-index can be polluted
     // by phantom records (mis-decoded txs in past runs creating Index >
     // on-chain map).
-    const existing = await getProxiesForOwner(db, ownerLc);
-    const proxiesById = new Map();
-    for (const p of existing) proxiesById.set(p.id, p);
-
-    const saltsSeen = new Set();
-    for (const p of existing) saltsSeen.add(normalizeSaltHex(p.Salt));
-
+    const { proxiesById, groups } = await readStoredProxies(db, ownerLc, ui);
+    signal?.throwIfAborted();
     const countersBySalt = new Map();
     const phantomIds = [];
-    for (const salt of saltsSeen) {
+    const reportGroups = () => ui?.setStage('verifying', 'Checking stored proxy counts',
+      countersBySalt.size, groups.size, 'proxy groups checked');
+    if (groups.size) reportGroups();
+    for (const [salt, { max: dbMax, rows }] of groups) {
       let onchainMax = null;
       try {
         const v = await pool.callContract(getCointoolAbi(), cointoolAddr, 'map', [address, salt], 8);
         onchainMax = Number(v);
       } catch (e) {
+        signal?.throwIfAborted();
         console.warn(`[COINTOOL] ${address} map(${salt}) probe failed; falling back to DB max-index`, e?.message || e);
-      }
-
-      let dbMax = 0;
-      for (const p of existing) {
-        if (normalizeSaltHex(p.Salt) !== salt) continue;
-        if (Number(p.Index) > dbMax) dbMax = Number(p.Index);
       }
 
       if (Number.isFinite(onchainMax) && onchainMax >= 0) {
         if (dbMax > onchainMax) {
           // Phantoms — DB has indices the contract never produced.
-          for (const p of existing) {
-            if (normalizeSaltHex(p.Salt) !== salt) continue;
+          for (const p of rows) {
             if (Number(p.Index) > onchainMax) phantomIds.push(p.id);
           }
           console.warn(`[COINTOOL] ${address} salt ${salt}: on-chain map=${onchainMax}, DB max=${dbMax} — ${phantomIds.length} phantom record(s) will be deleted`);
@@ -840,11 +900,14 @@
       } else {
         countersBySalt.set(salt, dbMax);
       }
+      reportGroups();
     }
+    groups.clear();
 
     // Delete phantom records before processing new txs.
     if (phantomIds.length > 0) {
-      ui?.setStage?.(`Deleting ${phantomIds.length} phantom record(s)`, 0, phantomIds.length);
+      ui?.setSource();
+      ui?.setStage('processing', 'Removing invalid proxy records', null, null, `${phantomIds.length.toLocaleString()} records`);
       await new Promise((resolve, reject) => {
         const tx = db.transaction('proxies', 'readwrite');
         const store = tx.objectStore('proxies');
@@ -860,7 +923,6 @@
 
     const updates = new Map(); // id -> record
     let highestBlock = lastTxBlock;
-    let processed = 0;
 
     function getRecord(id) {
       return updates.get(id) || proxiesById.get(id) || null;
@@ -870,59 +932,68 @@
       updates.set(rec.id, rec);
     }
 
-    for (const tx of txs) {
-      processed += 1;
-      if (processed === 1 || processed % 5 === 0 || processed === txs.length) {
-        ui?.setStage?.(`Cointool: processing tx ${processed}/${txs.length} (${updates.size} proxies updated)`, processed, txs.length);
-        // Yield to the browser so the progress bar repaints.
-        await scanDelay(0);
-      }
-
-      const decoded = decodeCointoolTx(web3, tx, countersBySalt);
-      if (!decoded) continue;
-
-      // For t() (create-new), determine the actual indices used by querying
-      // on-chain map at block-1 — that was the counter at tx execution
-      // time. indices = mapAtPrev+1 .. mapAtPrev+total.
-      if (decoded.kind === 'create-new' && Number.isFinite(decoded.total) && decoded.total > 0) {
+    // Fetch independent reads ahead, but apply counters and history in block order.
+    async function prepareTransaction(tx) {
+      const decoded = decodeCointoolTx(web3, tx);
+      if (!decoded) return null;
+      let previousIndex = null;
+      if (decoded.kind === 'create-new') {
+        if (!Number.isFinite(decoded.total) || decoded.total <= 0) return null;
+        const prevBlock = Number(tx.blockNumber) - 1;
         try {
-          const prevBlock = Number(tx.blockNumber) - 1;
-          const mapAtPrev = await pool.callContractAtBlock(getCointoolAbi(), cointoolAddr, 'map', [address, decoded.salt], prevBlock, 8);
-          const start = Number(mapAtPrev) + 1;
-          const ids = [];
-          for (let i = 0; i < decoded.total; i++) ids.push(start + i);
-          decoded.indices = ids;
-          if (start + decoded.total - 1 > (countersBySalt.get(decoded.salt) || 0)) {
-            countersBySalt.set(decoded.salt, start + decoded.total - 1);
-          }
+          const value = await pool.callContractAtBlock(getCointoolAbi(), cointoolAddr, 'map', [address, decoded.salt], prevBlock, 8);
+          previousIndex = Number(value);
         } catch (e) {
-          console.warn(`[COINTOOL] historic map() at block ${Number(tx.blockNumber) - 1} failed for ${tx.hash}; falling back to counter`, e?.message || e);
-          const start = (countersBySalt.get(decoded.salt) || 0) + 1;
-          const ids = [];
-          for (let i = 0; i < decoded.total; i++) ids.push(start + i);
-          decoded.indices = ids;
-          countersBySalt.set(decoded.salt, start + decoded.total - 1);
+          if (signal?.aborted) return null;
+          console.warn(`[COINTOOL] historic map() at block ${prevBlock} failed for ${tx.hash}; falling back to counter`, e?.message || e);
         }
+      } else if (!decoded.indices.length) {
+        return null;
       }
 
-      if (decoded.indices.length === 0) continue;
-
-      const blockNum = Number(tx.blockNumber);
-      const txTs = Number(tx.timeStamp) || 0;
-      if (blockNum > highestBlock) highestBlock = blockNum;
-
-      // Receipt fetch is the expensive part. Only fetch when we expect events.
       let mintLogsByProxy = null;
-      const needsReceipt = decoded.kind !== 'act' || decoded.payloadKind === 'remint' || decoded.payloadKind === 'mint';
-      if (needsReceipt) {
+      if (decoded.kind !== 'act' || decoded.payloadKind === 'remint' || decoded.payloadKind === 'mint') {
         try {
           const receipt = await pool.getTransactionReceipt(tx.hash);
           mintLogsByProxy = indexMintEventsByProxy(receipt, mintTopic);
         } catch (e) {
+          if (signal?.aborted) return null;
           console.warn(`[COINTOOL] receipt fetch failed ${tx.hash}:`, e?.message || e);
           mintLogsByProxy = new Map();
         }
       }
+      return { decoded, previousIndex, mintLogsByProxy };
+    }
+
+    const pending = [];
+    for (let processed = 0; processed < txs.length; processed++) {
+      if (processed % 5 === 0) {
+        ui?.setStage('processing', 'Processing transactions', processed, txs.length, `${updates.size.toLocaleString()} proxies updated`);
+        await scanDelay(0);
+      }
+      signal?.throwIfAborted();
+      const lookahead = Math.min(8, Math.max(1, pool.liveSize()), txs.length - processed);
+      while (pending.length < lookahead) {
+        pending.push(prepareTransaction(txs[processed + pending.length]));
+      }
+      const tx = txs[processed];
+      const prepared = await pending.shift();
+      signal?.throwIfAborted();
+      if (!prepared) continue;
+      const { decoded, previousIndex, mintLogsByProxy } = prepared;
+      const counter = countersBySalt.get(decoded.salt) || 0;
+      if (decoded.kind === 'create-new') {
+        const start = (previousIndex ?? counter) + 1;
+        for (let i = 0; i < decoded.total; i++) decoded.indices.push(start + i);
+      }
+      if (decoded.kind !== 'act') {
+        const last = decoded.indices[decoded.indices.length - 1];
+        if (last > counter) countersBySalt.set(decoded.salt, last);
+      }
+
+      const blockNum = Number(tx.blockNumber);
+      const txTs = Number(tx.timeStamp) || 0;
+      if (blockNum > highestBlock) highestBlock = blockNum;
 
       for (const idx of decoded.indices) {
         const proxyAddr = computeProxyAddress(web3, cointoolAddr, idx, decoded.salt, address);
@@ -1065,6 +1136,8 @@
       }
     }
 
+    ui?.setStage('processing', 'Processing transactions', txs.length, txs.length, `${updates.size.toLocaleString()} proxies updated`);
+
     // Maturity sweep: bump Maturing → Claimable for matured proxies (only
     // touch records we wrote this run; on next scan others get re-evaluated).
     const nowSec = Math.floor(Date.now() / 1000);
@@ -1083,8 +1156,9 @@
 
     // Bulk write all updated records.
     if (updates.size > 0) {
-      ui?.setStage?.(`Writing ${updates.size} proxies to DB`, 0, updates.size);
-      await bulkPutProxies(db, Array.from(updates.values()));
+      ui?.setSource();
+      ui?.setStage('processing', 'Saving proxy records', null, null, `${updates.size.toLocaleString()} proxies`);
+      await bulkPutProxies(db, Array.from(updates.values()), signal);
     }
 
     // Verify against XEN: for every record we believe is Claimable or
@@ -1107,7 +1181,7 @@
       console.log(`[COINTOOL] ${address}: incremental scan — verifying ${toVerify.length} touched records (skipping ${allRecs.size - updates.size} unchanged)`);
     }
     if (toVerify.length > 0) {
-      ui?.setStage?.(`Verifying ${toVerify.length} proxy state(s) against XEN`, 0, toVerify.length);
+      ui?.setStage('verifying', 'Verifying proxy state', 0, toVerify.length);
       const xenAddr = getXenAddress();
       const live = Math.max(1, pool.liveSize());
       const PARALLEL = Math.max(2, Math.min(live * 2, 12));
@@ -1117,6 +1191,7 @@
       let probed = 0;
       let lastLog = Date.now();
       for (let i = 0; i < toVerify.length; i += PARALLEL) {
+        signal?.throwIfAborted();
         const batch = toVerify.slice(i, i + PARALLEL);
         await Promise.all(batch.map(async (rec) => {
           try {
@@ -1124,6 +1199,8 @@
             const term = Number(info.term);
             const matTs = Number(info.maturityTs);
             const rank = String(info.rank);
+            const amplifier = Number(info.amplifier);
+            const eaaRate = Number(info.eaaRate);
             if (!Number.isFinite(term) || term <= 0) {
               // XEN has no pending mint here — proxy was claimed already.
               if (rec.Status !== 'Claimed') {
@@ -1137,11 +1214,15 @@
               // reflect the actual on-chain state (heals any drift).
               const drift = (Number(rec.Term) !== term)
                 || (Number(rec.Maturity_TS) !== matTs)
-                || (String(rec.Rank) !== rank);
+                || (String(rec.Rank) !== rank)
+                || (Number.isFinite(amplifier) && amplifier > 0 && Number(rec.Amplifier) !== amplifier)
+                || (Number.isFinite(eaaRate) && eaaRate >= 0 && Number(rec.EaaRate) !== eaaRate);
               if (drift) {
                 rec.Term = term;
                 rec.Maturity_TS = matTs;
                 rec.Rank = rank;
+                if (Number.isFinite(amplifier) && amplifier > 0) rec.Amplifier = amplifier;
+                if (Number.isFinite(eaaRate) && eaaRate >= 0) rec.EaaRate = eaaRate;
                 corrections.set(rec.id, rec);
               }
               const newStatus = matTs <= nowSec ? 'Claimable' : 'Maturing';
@@ -1155,21 +1236,23 @@
             failedVerify.push(rec);
           }
         }));
+        signal?.throwIfAborted();
         probed += batch.length;
         if (probed === toVerify.length || Date.now() - lastLog > 300) {
           lastLog = Date.now();
-          ui?.setStage?.(`Verifying proxy state ${probed}/${toVerify.length} (${corrections.size} corrections, ${pool.liveSize()}/${pool.size()} RPCs live)`, probed, toVerify.length);
+          ui?.setStage('verifying', 'Verifying proxy state', probed, toVerify.length,
+            `${corrections.size.toLocaleString()} corrected · ${pool.liveSize()} of ${pool.size()} RPCs live`);
           await scanDelay(0);
         }
         // Always pace between batches so we don't burst into 429s.
         // Adaptive pacing: 50–250ms based on how stressed the pool looks.
         const stressed = pool.summary().some(p => p.failures > 2 && !p.banned);
         const delay = stressed ? 250 : 50;
-        await scanDelay(delay + Math.floor(Math.random() * 50));
+        await ui.waitForScan(() => scanDelay(delay + Math.floor(Math.random() * 50)));
         // If we lost too many RPCs, pause to give them a chance to recover.
         if (pool.liveSize() === 0) {
           console.warn('[COINTOOL] All RPCs cooling/banned — pausing 5s');
-          await new Promise(r => setTimeout(r, 5000));
+          await ui.waitForScan(() => scanDelay(5000));
         }
       }
       // Second pass: serial + slow pace for the records whose verification
@@ -1177,7 +1260,7 @@
       // missed during 429 storms.
       if (failedVerify.length > 0) {
         console.log(`[COINTOOL] ${address}: ${failedVerify.length} proxies failed first-pass verification, retrying serially`);
-        ui?.setStage?.(`Retrying ${failedVerify.length} verification(s) at slow pace`, 0, failedVerify.length);
+        ui?.setStage('retrying', 'Retrying proxy verification', 0, failedVerify.length);
         let retryDone = 0;
         let retrySuccess = 0;
         for (const rec of failedVerify) {
@@ -1186,6 +1269,8 @@
             const term = Number(info.term);
             const matTs = Number(info.maturityTs);
             const rank = String(info.rank);
+            const amplifier = Number(info.amplifier);
+            const eaaRate = Number(info.eaaRate);
             if (!Number.isFinite(term) || term <= 0) {
               if (rec.Status !== 'Claimed') {
                 rec.Status = 'Claimed';
@@ -1196,11 +1281,15 @@
             } else {
               const drift = (Number(rec.Term) !== term)
                 || (Number(rec.Maturity_TS) !== matTs)
-                || (String(rec.Rank) !== rank);
+                || (String(rec.Rank) !== rank)
+                || (Number.isFinite(amplifier) && amplifier > 0 && Number(rec.Amplifier) !== amplifier)
+                || (Number.isFinite(eaaRate) && eaaRate >= 0 && Number(rec.EaaRate) !== eaaRate);
               if (drift) {
                 rec.Term = term;
                 rec.Maturity_TS = matTs;
                 rec.Rank = rank;
+                if (Number.isFinite(amplifier) && amplifier > 0) rec.Amplifier = amplifier;
+                if (Number.isFinite(eaaRate) && eaaRate >= 0) rec.EaaRate = eaaRate;
                 corrections.set(rec.id, rec);
               }
               const newStatus = matTs <= nowSec ? 'Claimable' : 'Maturing';
@@ -1215,10 +1304,11 @@
           }
           retryDone += 1;
           if (retryDone % 25 === 0 || retryDone === failedVerify.length) {
-            ui?.setStage?.(`Retry verification ${retryDone}/${failedVerify.length} (${retrySuccess} succeeded)`, retryDone, failedVerify.length);
+            ui?.setStage('retrying', 'Retrying proxy verification', retryDone, failedVerify.length,
+              `${retrySuccess.toLocaleString()} verified`);
           }
           // Slow pace: 350ms minimum between retries (well under any RPC's rate limit).
-          await new Promise(r => setTimeout(r, 350));
+          await ui.waitForScan(() => scanDelay(350));
         }
         const stillFailed = failedVerify.length - retrySuccess;
         console.log(`[COINTOOL] ${address}: retry pass — ${retrySuccess} verified, ${stillFailed} still failed`);
@@ -1229,13 +1319,14 @@
 
       if (corrections.size > 0) {
         console.log(`[COINTOOL] ${address}: XEN verification corrected ${corrections.size}/${toVerify.length} proxy states`);
-        await bulkPutProxies(db, Array.from(corrections.values()));
+        await bulkPutProxies(db, Array.from(corrections.values()), signal);
       } else {
         console.log(`[COINTOOL] ${address}: XEN verification confirmed all ${toVerify.length} proxy states`);
       }
     }
 
-    ui?.setStage?.(`Validating ${countersBySalt.size} salt(s) against on-chain map(...)`, 0, countersBySalt.size);
+    ui?.setStage('verifying', 'Validating proxy counts', 0, countersBySalt.size);
+    let saltsChecked = 0;
     // Final validation: re-fetch on-chain map(user, salt) and warn if our
     // walk drifted from truth (Etherscan lag, missed txs, etc).
     for (const [salt, maxIndex] of countersBySalt.entries()) {
@@ -1248,15 +1339,20 @@
           console.warn(`[COINTOOL] ${address} salt ${salt}: on-chain map=${onchainNum} but scanner counter=${maxIndex}. ${maxIndex - onchainNum} phantom record(s) may have been created — next scan will clean up.`);
         }
       } catch (e) {
+        signal?.throwIfAborted();
         console.warn(`[COINTOOL] map(${address}, ${salt}) call failed:`, e?.message || e);
       }
+      ui?.setStage('verifying', 'Validating proxy counts', ++saltsChecked, countersBySalt.size);
     }
 
+    signal?.throwIfAborted();
     await putScanState(db, ownerLc, {
       lastScannedBlock: toBlock,
       lastTransactionBlock: highestBlock || lastTxBlock
     });
 
+    ui?.setSource();
+    ui?.setStage('complete', 'Cointool address scan complete');
     console.log(`[COINTOOL] ${address}: scanned ${txs.length} txs, wrote ${updates.size} proxy updates, total proxies for this owner: ${allRecs.size}`);
     return { newOrUpdated: updates.size, total: allRecs.size };
   }
@@ -1265,7 +1361,7 @@
   // Public entry points
   // -----------------------------
 
-  async function scan() {
+  async function scan({ forceRescan = !!document.getElementById('forceRescan')?.checked } = {}) {
     const addressEl = document.getElementById('ethAddress');
     const rpcEl = document.getElementById('customRPC');
     const addressInput = (window.normalizeMultiLineValue ? window.normalizeMultiLineValue(addressEl?.value || '', 'address') : (addressEl?.value || '')).trim();
@@ -1273,7 +1369,6 @@
     if (addressEl) addressEl.value = addressInput;
     if (rpcEl) rpcEl.value = rpcInput;
     const etherscanApiKey = (document.getElementById('etherscanApiKey')?.value || '').trim();
-    const forceRescan = !!document.getElementById('forceRescan')?.checked;
 
     if (!addressInput) { alert('Please enter at least one wallet address.'); return; }
     if (!etherscanApiKey) { alert('Please enter an Etherscan Multichain API key.'); return; }
@@ -1294,28 +1389,25 @@
     if (window.progressUI) {
       window.progressUI.show(true);
       window.progressUI.setType('Cointool');
-      window.progressUI.setStage?.(`Starting Cointool scan for ${addresses.length} address(es)`, 0, addresses.length);
     }
 
     console.log(`[COINTOOL] Starting scan for ${addresses.length} address(es), forceRescan=${forceRescan}`);
 
     for (let i = 0; i < addresses.length; i++) {
+      if (window.__wenxenScanCancelRequested) return;
       const address = addresses[i];
       window.progressUI?.setAddress?.(i + 1, addresses.length, address);
-      window.progressUI?.setStage?.(`Address ${i + 1}/${addresses.length}: ${address}`, i, addresses.length);
       try {
         await scanAddress(web3, db, address, etherscanApiKey, forceRescan, window.progressUI);
       } catch (e) {
+        if (window.__wenxenScanCancelRequested) return;
+        window.progressUI?.setStage('paused', 'Could not scan address');
         console.error(`[COINTOOL] scan failed for ${address}:`, e);
         alert(`Cointool scan failed for ${address}: ${e?.message || e}`);
       }
     }
 
-    setTimeout(() => {
-      if (!window.__scanAllActive && document.getElementById('progressContainer')) {
-        document.getElementById('progressContainer').style.display = 'none';
-      }
-    }, 800);
+    if (!window.__scanUnifiedActive) setTimeout(() => window.progressUI?.show(false), 800);
   }
 
   // -----------------------------
@@ -1508,6 +1600,7 @@
     },
     scan,
     openDB,
+    isUsableRpcUrl,
     // utilities exposed for unified_view and main_app
     getProxiesForOwner,
     getProxyById,

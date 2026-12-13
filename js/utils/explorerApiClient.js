@@ -75,17 +75,21 @@
     let lastError;
 
     for (let attempt = 1; attempt <= attempts; attempt++) {
+      options.signal?.throwIfAborted();
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
       try {
         await waitForSlot();
-        const response = await fetch(buildUrl(params, apiKey), { signal: controller.signal });
+        const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
+        signal.throwIfAborted();
+        const response = await fetch(buildUrl(params, apiKey), { signal });
         clearTimeout(timeoutId);
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const data = await response.json();
         return normalizeRows(data);
       } catch (error) {
         clearTimeout(timeoutId);
+        options.signal?.throwIfAborted();
         lastError = error;
         if (attempt >= attempts) break;
 

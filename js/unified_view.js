@@ -106,26 +106,33 @@ function updateStakeSummaryLine(){
 // NEW, ROBUST VERSION of the main scan function
 
 
-  async function scanUnified(){
+  let progressHideTimeout;
+
+  async function scanUnified(requestedMode){
     const liveScanBtn = document.getElementById("scanBtn");
     const modeToggleEl = document.getElementById("scanModeToggle");
     const stopBtn = document.getElementById("cancelScanBtn");
-    if (!liveScanBtn) return;
+    if (!liveScanBtn || liveScanBtn.hasAttribute('aria-busy')) return;
+    clearTimeout(progressHideTimeout);
 
-    const mode = getMode();
+    const mode = requestedMode || getMode();
+    const controller = new AbortController();
     window.__wenxenScanCancelRequested = false;
     let stoppedByUser = false;
     const shouldStop = () => stoppedByUser || window.__wenxenScanCancelRequested === true;
     const markStopped = () => {
       stoppedByUser = true;
       window.__wenxenScanCancelRequested = true;
+      controller.abort();
+      window.rpcHealth?.cancelScan();
       const lbl = document.getElementById("scanBtnLabel");
       if (lbl) lbl.textContent = "Stopping...";
       if (stopBtn) {
         stopBtn.disabled = true;
         stopBtn.textContent = "Stopping...";
       }
-      try { window.progressUI?.setType?.("Stopping scan"); } catch {}
+      window.progressUI?.setSource();
+      window.progressUI?.setStage('paused', 'Stopping scan…');
     };
 
     // Ensure progress container is visible immediately and type is labeled
@@ -163,8 +170,8 @@ function updateStakeSummaryLine(){
     } catch {}
 
     // If Force Rescan is checked, confirm and CLEAR stores for the selected mode first (fast path)
+    const force = !requestedMode && !!document.getElementById('forceRescan')?.checked;
     try {
-      const force = !!document.getElementById('forceRescan')?.checked;
       if (force) {
         const currentChain = window.chainManager?.getCurrentChain?.() || 'ETHEREUM';
         const dbNames = window.chainManager?.getDatabaseNames?.(currentChain) || {
@@ -295,37 +302,56 @@ function updateStakeSummaryLine(){
 
     const previousUnifiedScanState = window.__scanUnifiedActive;
     window.__scanUnifiedActive = true;
+    window.progressUI.scanSignal = controller.signal;
+    let finishRpcChecks;
 
     try {
+      if (shouldStop()) return;
+      finishRpcChecks = window.rpcHealth?.startScan();
       // If we're scanning everything, keep the progress bar under our control
       if (mode === "all") {
         window.__scanAllActive = true;
         if (window.progressUI) window.progressUI.show(true);
       }
 
-      // Step 1: Run the actual data scans (sequential)
-      if (mode === "all") {
-        if (typeof window.scanMints === "function") { await window.scanMints(); }
+      // Use the same force setting for every scanner, even if the checkbox changes mid-scan.
+      const selected = mode === 'all' ? ['cointool', 'xenft', 'stake-xenft', 'stake'] : [mode];
+      for (const type of selected) {
         if (shouldStop()) return;
-        if (window.xenft && typeof window.xenft.scan === "function") { await window.xenft.scan(); }
-        if (shouldStop()) return;
-        if (window.xenftStake && typeof window.xenftStake.scan === "function") { await window.xenftStake.scan(); }
-        if (shouldStop()) return;
-        if (window.xenStake && typeof window.xenStake.scan === "function") { await window.xenStake.scan(); } // ✅ added regular Stakes
-      } else if (mode === "cointool") {
-        if (typeof window.scanMints === "function") { await window.scanMints(); }
-      } else if (mode === "xenft") {
-        if (window.xenft && typeof window.xenft.scan === "function") { await window.xenft.scan(); }
-      } else if (mode === "stake-xenft") {
-        if (window.xenftStake && typeof window.xenftStake.scan === "function") { await window.xenftStake.scan(); }
-      } else if (mode === "stake") {
-        if (window.xenStake && typeof window.xenStake.scan === "function") { await window.xenStake.scan(); }
+        const options = { forceRescan: force };
+        if (type === 'cointool') await window.scanMints?.(options);
+        if (type === 'xenft') await window.xenft?.scan?.(options);
+        if (type === 'stake-xenft') await window.xenftStake?.scan?.(options);
+        if (type === 'stake') await window.xenStake?.scan?.(options);
       }
+    } catch (error) {
+      if (!shouldStop()) throw error;
     } finally {
+      if (finishRpcChecks && !shouldStop()) {
+        let showingChecks = false;
+        const waiting = setTimeout(() => {
+          showingChecks = true;
+          window.progressUI?.setSource();
+          window.progressUI?.setStage('verifying', 'Checking RPC availability');
+        }, 250);
+        try {
+          await finishRpcChecks();
+        } catch {
+          showImportStatus('Could not save RPC health checks.', 'error');
+        } finally {
+          clearTimeout(waiting);
+          if (showingChecks && !shouldStop()) {
+            window.progressUI?.setStage('complete', 'RPC checks finished');
+          }
+        }
+      }
       const cancelled = shouldStop();
+      window.progressUI.scanSignal = null;
       window.__wenxenScanCancelRequested = false;
       window.__scanUnifiedActive = previousUnifiedScanState;
+      if (mode === 'all') window.__scanAllActive = false;
 
+      liveScanBtn.removeAttribute('aria-busy');
       // Step 2: Restore the buttons right away
       if (typeof window.validateInputs === "function") {
         try { window.validateInputs(); } catch { liveScanBtn.disabled = false; }
@@ -340,36 +366,18 @@ function updateStakeSummaryLine(){
         // fallback if label span missing
         liveScanBtn.textContent = liveScanBtn.dataset.prevText || "Scan All";
       }
-      liveScanBtn.removeAttribute("aria-busy");
       if (stopBtn) { stopBtn.style.display = "none"; stopBtn.onclick = null; stopBtn.disabled = false; }
       if (cancelled) {
-        try { window.progressUI?.setType?.("Scan stopped"); } catch (_) {}
+        window.progressUI?.setStage('paused', 'Scan stopped');
       }
 
-      // Step 3: If this was “Scan All”, hide progress a moment after everything finishes
-      if (mode === "all") {
-        setTimeout(() => {
-          window.__scanAllActive = false;
-          const pc  = document.getElementById("progressContainer");
-          const at  = document.getElementById("addressProgressText");
-          const tt  = document.getElementById("tokenProgressText");
-          const etr = document.getElementById("etrText");
-          if (window.progressUI) window.progressUI.show(false); else if (pc) pc.style.display = "none";
-          if (at)  at.textContent = "";
-          if (tt)  tt.textContent = "";
-          if (etr) etr.textContent = "";
-        }, 1200);
-      } else {
-        setTimeout(() => {
-          try { window.progressUI?.show?.(false); } catch (_) {}
-        }, 400);
-      }
+      progressHideTimeout = setTimeout(() => window.progressUI?.show(false), 1200);
     }
 
     if (stoppedByUser) return;
 
     // Finally, uncheck the Force Rescan option after a completed scan
-    try { const cb = document.getElementById('forceRescan'); if (cb) cb.checked = false; } catch {}
+    try { const cb = document.getElementById('forceRescan'); if (!requestedMode && cb) cb.checked = false; } catch {}
 
     // Step 3: Auto-remove duplicates before the single final UI refresh.
     try {
@@ -435,7 +443,8 @@ function updateStakeSummaryLine(){
   const clone = scanBtn.cloneNode(true);
   scanBtn.parentNode.replaceChild(clone, scanBtn);
   scanBtn = clone; // Re-assign the scanBtn variable to the new element
-  scanBtn.addEventListener("click", scanUnified);
+  scanBtn.addEventListener("click", () => scanUnified());
+  window.runConfirmedScan = mode => scanUnified(mode);
 
   // Hide any legacy “Scan XENFTs” button if it got injected earlier
   try { const legacy = document.getElementById("scanXenftBtn"); if (legacy) legacy.style.display = "none"; } catch {}
@@ -514,40 +523,17 @@ function setMaturityHeaderFilterFromDate(dt) {
   const y = dt.getFullYear();
   const m = months[dt.getMonth()];
   const d = String(dt.getDate()); // ← no padStart
-  setHeaderFilterTextDebounced("Maturity_Date_Fmt", `${y} ${m} ${d}`);
-
-  // Make sure Tabulator re-evaluates immediately
-  try { window.cointoolTable?.refreshFilter(); } catch (_) {}
-
-  // Ensure Status and Type header filters are set to All as well (use Tabulator API when possible)
-  try {
-    if (window.cointoolTable && typeof window.cointoolTable.setHeaderFilterValue === 'function') {
-      window.cointoolTable.setHeaderFilterValue('Status', '');
-      window.cointoolTable.setHeaderFilterValue('SourceType', '');
-    } else {
-      const setSelectToAll = (field) => {
-        const root = document.querySelector(`.tabulator-col[tabulator-field="${field}"] .tabulator-header-filter`);
-        if (!root) return;
-        const sel = root.querySelector('select');
-        const inp = root.querySelector('input');
-        const v = '';
-        if (sel) {
-          sel.value = v;
-          sel.dispatchEvent(new Event('change', { bubbles: true }));
-          sel.dispatchEvent(new Event('input',  { bubbles: true }));
-        } else if (inp) {
-          inp.value = v;
-          inp.dispatchEvent(new Event('input',  { bubbles: true }));
-          inp.dispatchEvent(new Event('change', { bubbles: true }));
-          inp.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, key: 'Enter', code: 'Enter', keyCode: 13 }));
-        }
-      };
-      setSelectToAll('Status');
-      setSelectToAll('SourceType');
-    }
-  } catch (_) {}
+  applyCalendarFilter(`${y} ${m} ${d}`, true);
 }
 
+function applyCalendarFilter(value, resetType = false) {
+  syncDashboardChip('', !!value);
+  requestDashboardFilter(table => {
+    table.setHeaderFilterValue('Status', '');
+    if (resetType) table.setHeaderFilterValue('SourceType', '');
+    table.setHeaderFilterValue('Maturity_Date_Fmt', value);
+  }, value || 'All');
+}
 
 (function(){
   // Hide any legacy/standalone XENFT table if present
@@ -611,9 +597,58 @@ function setMaturityHeaderFilterFromDate(dt) {
     return Math.min(128, raw);
   }
 
+  function _getCointoolRewardOptions() {
+    let constants = null;
+    try { constants = window.chainManager?.getCurrentConfig?.()?.constants || null; } catch (_) {}
+    if (!constants) {
+      try { constants = window.getChainConfig?.()?.constants || null; } catch (_) {}
+    }
+    return {
+      xenGenesisTs: Number(constants?.XEN_GENESIS_TIMESTAMP)
+        || (Number(constants?.XEN_GENESIS_DATE_MS) / 1000)
+        || 0,
+      rewardAmplifierStart: Number(constants?.BASE_AMP) || 3000
+    };
+  }
+
+  function _cointoolProxyRewardFactor(proxy, options = _getCointoolRewardOptions()) {
+    let amplifier = Number(proxy?.Amplifier ?? proxy?.amplifier ?? proxy?.AMP ?? proxy?.amp);
+    if (!Number.isFinite(amplifier) || amplifier <= 0) {
+      const mintTs = xenRewards.mintTime(proxy);
+      const genesisTs = Number(options.xenGenesisTs) || 0;
+      if (Number.isFinite(mintTs) && mintTs >= genesisTs && genesisTs > 0) {
+        amplifier = Math.max(
+          (Number(options.rewardAmplifierStart) || 3000) - Math.floor((mintTs - genesisTs) / 86400),
+          1
+        );
+      }
+    }
+    if (!Number.isFinite(amplifier) || amplifier <= 0) return 0;
+
+    let eaaRate = Number(proxy?.EaaRate ?? proxy?.eaaRate ?? proxy?.eaa);
+    if (!Number.isFinite(eaaRate) || eaaRate < 0) {
+      const rank = Number(proxy?.Rank ?? proxy?.rank);
+      eaaRate = Number.isFinite(rank) && rank > 0
+        ? xenRewards.eaa(rank)
+        : 0;
+    }
+    return amplifier * (1000 + eaaRate) / 1000;
+  }
+
   function _yieldToBrowser() {
     if (typeof window.yieldToUi === 'function') return window.yieldToUi();
     return new Promise(resolve => setTimeout(resolve, 0));
+  }
+
+  function _setLocalLoadProgress(percent, label, reset = false) {
+    const current = Number(window.__wenxenLocalLoadProgress?.percent) || 0;
+    const next = Math.max(0, Math.min(100, Number(percent) || 0));
+    const reported = reset ? next : Math.max(current, next);
+    window.__wenxenLocalLoadProgress = {
+      percent: reported,
+      label: String(label || 'Loading local data...')
+    };
+    try { window.summaryOption2?.updateLoadingProgress?.(reported, label); } catch (_) {}
   }
 
   async function _readStoreInBatches(db, storeName, batchSize = 5000) {
@@ -621,42 +656,23 @@ function setMaturityHeaderFilterFromDate(dt) {
     let range = null;
 
     while (true) {
-      const { rows, keys } = await new Promise((resolve, reject) => {
-        const tx = db.transaction(storeName, 'readonly');
-        const store = tx.objectStore(storeName);
-        const rowsReq = store.getAll(range, batchSize);
-        const keysReq = store.getAllKeys(range, batchSize);
-
-        let rows = null;
-        let keys = null;
-        const finish = () => {
-          if (rows !== null && keys !== null) resolve({ rows, keys });
-        };
-
-        rowsReq.onsuccess = () => {
-          rows = rowsReq.result || [];
-          finish();
-        };
-        keysReq.onsuccess = () => {
-          keys = keysReq.result || [];
-          finish();
-        };
-        rowsReq.onerror = () => reject(rowsReq.error);
-        keysReq.onerror = () => reject(keysReq.error);
-        tx.onerror = () => reject(tx.error);
+      const rows = await new Promise((resolve, reject) => {
+        const store = db.transaction(storeName, 'readonly').objectStore(storeName);
+        const request = store.getAll(range, batchSize);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
       });
-
-      if (!rows.length) break;
       out.push(...rows);
-      if (rows.length < batchSize || !keys.length) break;
-      range = IDBKeyRange.lowerBound(keys[keys.length - 1], true);
+      if (rows.length < batchSize) break;
+      // Proxy and summary stores use inline id keys.
+      range = IDBKeyRange.lowerBound(rows[rows.length - 1].id, true);
       await _yieldToBrowser();
     }
 
     return out;
   }
 
-  const COINTOOL_RENDER_CACHE_VERSION = 2;
+  const COINTOOL_RENDER_CACHE_VERSION = 4;
   const COINTOOL_RENDER_CACHE_CHUNK_SIZE = 250;
   const COINTOOL_SUMMARY_VERSION = 1;
   const COINTOOL_SUMMARY_STORES = ['summaryByType', 'summaryByStatus', 'summaryByDay', 'summaryByOwner', 'summaryMetadata'];
@@ -875,19 +891,20 @@ function setMaturityHeaderFilterFromDate(dt) {
     return true;
   }
 
-  async function _buildCointoolSummaryIndex(proxies, maxPerBatch) {
+  async function _buildCointoolSummaryIndex(db, maxPerBatch) {
     const started = performance?.now?.() || Date.now();
     const isCancellation = error => /cancel|chain-change|backup-import|chunk-size/i.test(error?.message || '');
     try {
       if (window.wenxen?.workerClient?.isAvailable?.()) {
-        const raw = await window.wenxen.workerClient.run('buildCointoolSummary', {
-          proxies,
+        const raw = await window.wenxen.workerClient.run('readCointoolData', {
+          dbName: db.name,
+          summaryOnly: true,
           maxPerBatch,
           invalidatedAt: _getRenderCacheInvalidatedAt(),
           nowSec: Math.floor(Date.now() / 1000)
         }, {
           jobName: 'summary:cointool',
-          meta: { records: proxies.length, maxPerBatch }
+          meta: { maxPerBatch }
         });
         window.wenxen?.perf?.set?.('lastSummaryRebuildMs', Math.round((performance?.now?.() || Date.now()) - started));
         return _normalizeCointoolSummaryIndex(raw);
@@ -897,32 +914,42 @@ function setMaturityHeaderFilterFromDate(dt) {
       window.wenxen?.perf?.event?.({ type: 'worker-fallback', task: 'buildCointoolSummary', message: error?.message || String(error) });
     }
 
-    const index = _buildCointoolSummaryIndexFromProxies(proxies, maxPerBatch);
+    const index = _buildCointoolSummaryIndexFromProxies(await _readAllProxies(db), maxPerBatch);
     window.wenxen?.perf?.set?.('lastSummaryRebuildMs', Math.round((performance?.now?.() || Date.now()) - started));
     return index;
   }
 
-  async function _buildCointoolRenderData(proxies, maxPerBatch) {
+  async function _buildCointoolRenderData(db, maxPerBatch, onProgress) {
     const started = performance?.now?.() || Date.now();
+    const rewardOptions = _getCointoolRewardOptions();
     const isCancellation = error => /cancel|chain-change|backup-import|chunk-size/i.test(error?.message || '');
     try {
       if (window.wenxen?.workerClient?.isAvailable?.()) {
-        const result = await window.wenxen.workerClient.run('buildCointoolRenderData', {
-          proxies,
+        const result = await window.wenxen.workerClient.run('readCointoolData', {
+          dbName: db.name,
           maxPerBatch,
           invalidatedAt: _getRenderCacheInvalidatedAt(),
-          nowSec: Math.floor(Date.now() / 1000)
+          nowSec: Math.floor(Date.now() / 1000),
+          ...rewardOptions
         }, {
           jobName: 'render:cointool',
-          meta: { records: proxies.length, maxPerBatch }
+          meta: { maxPerBatch },
+          onProgress: (percent, detail) => {
+            const stage = detail?.stage === 'reading'
+              ? `Reading Cointool records (${detail.processed.toLocaleString()} / ${detail.total.toLocaleString()})`
+              : 'Preparing Cointool rows...';
+            onProgress?.(Math.max(0, Math.min(1, Number(percent) / 100)), stage);
+          }
         });
+        if (!result?.summary || !Array.isArray(result.rows)) throw new Error('Invalid worker result');
+        window.wenxen?.perf?.set?.('proxyRecordCount', result.summary.metadata.proxyCount);
         const elapsedMs = Math.round((performance?.now?.() || Date.now()) - started);
         window.wenxen?.perf?.set?.('lastCointoolGroupingMs', elapsedMs);
         window.wenxen?.perf?.set?.('lastCointoolGroupingSource', 'worker');
         window.wenxen?.perf?.set?.('lastSummaryRebuildMs', elapsedMs);
         return {
-          rows: Array.isArray(result?.rows) ? result.rows : [],
-          summary: result?.summary ? _normalizeCointoolSummaryIndex(result.summary) : null,
+          rows: result.rows,
+          summary: _normalizeCointoolSummaryIndex(result.summary),
           source: 'worker',
           elapsedMs
         };
@@ -932,8 +959,12 @@ function setMaturityHeaderFilterFromDate(dt) {
       window.wenxen?.perf?.event?.({ type: 'worker-fallback', task: 'buildCointoolRenderData', message: error?.message || String(error) });
     }
 
+    const proxies = await _readAllProxies(db);
+    onProgress?.(0.35, 'Summarizing Cointool records...');
     const summary = _buildCointoolSummaryIndexFromProxies(proxies, maxPerBatch);
-    const rows = await _groupAndChunkProxies(proxies, maxPerBatch);
+    onProgress?.(0.55, 'Grouping Cointool records...');
+    const rows = await _groupAndChunkProxies(proxies, maxPerBatch, rewardOptions);
+    onProgress?.(1, 'Cointool records loaded');
     const elapsedMs = Math.round((performance?.now?.() || Date.now()) - started);
     window.wenxen?.perf?.set?.('lastCointoolGroupingMs', elapsedMs);
     window.wenxen?.perf?.set?.('lastCointoolGroupingSource', 'main-thread');
@@ -949,11 +980,11 @@ function setMaturityHeaderFilterFromDate(dt) {
       return index;
     }
 
-    if (!options.allowRebuild && !Array.isArray(options.proxies)) return null;
-    const proxies = Array.isArray(options.proxies) ? options.proxies : await _readAllProxies();
-    if (!proxies.length) return null;
-
-    index = await _buildCointoolSummaryIndex(proxies, maxPerBatch);
+    const db = window.cointoolDb || window.dbInstance;
+    if (!options.allowRebuild || !db?.objectStoreNames.contains('proxies')) return null;
+    const invalidatedAt = _getRenderCacheInvalidatedAt();
+    index = await _buildCointoolSummaryIndex(db, maxPerBatch);
+    if (db !== (window.cointoolDb || window.dbInstance) || invalidatedAt !== _getRenderCacheInvalidatedAt()) return null;
     window._cointoolSummaryIndex = index;
     _writeCointoolSummaryIndex(index).catch(() => {});
     return index;
@@ -1206,7 +1237,7 @@ function setMaturityHeaderFilterFromDate(dt) {
         tx.objectStore('scanState').put(row);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
-      } catch (e) { resolve(); }
+      } catch (e) { reject(e); }
     });
   }
 
@@ -1246,10 +1277,11 @@ function setMaturityHeaderFilterFromDate(dt) {
       const rows = [];
       for (let i = 0; i < chunks; i++) {
         const chunk = await _scanStateGet(db, `${baseKey}:chunk:${i}`);
-        if (!chunk || !Array.isArray(chunk.rows)) return null;
+        if (chunk?.updatedAt !== meta.createdAt || !Array.isArray(chunk.rows)) return null;
         rows.push(...chunk.rows);
         if (i % 4 === 3) await _yieldToBrowser();
       }
+      if (rows.length !== meta.rowCount || meta.createdAt < _getRenderCacheInvalidatedAt()) return null;
       window.wenxen?.perf?.set?.('renderCacheStatus', 'hit');
       return _hydrateCachedCointoolRows(rows);
     } catch (_) {
@@ -1260,18 +1292,18 @@ function setMaturityHeaderFilterFromDate(dt) {
 
   function _scheduleWriteCointoolRenderCache(rows, maxPerBatch) {
     if (!Array.isArray(rows)) return;
+    const db = window.cointoolDb || window.dbInstance;
+    const invalidatedAt = _getRenderCacheInvalidatedAt();
     setTimeout(() => {
-      _writeCointoolRenderCache(rows, maxPerBatch).catch(() => {});
+      _writeCointoolRenderCache(db, rows, maxPerBatch, invalidatedAt).catch(() => {});
     }, 0);
   }
 
-  async function _writeCointoolRenderCache(rows, maxPerBatch) {
-    const db = window.cointoolDb || window.dbInstance;
+  async function _writeCointoolRenderCache(db, rows, maxPerBatch, invalidatedAtStart) {
     if (!db?.objectStoreNames?.contains?.('scanState')) return;
 
     const baseKey = _renderCacheBaseKey(maxPerBatch);
     const createdAt = Date.now();
-    const invalidatedAtStart = _getRenderCacheInvalidatedAt();
     const chunks = Math.ceil(rows.length / COINTOOL_RENDER_CACHE_CHUNK_SIZE);
 
     for (let i = 0; i < chunks; i++) {
@@ -1296,14 +1328,10 @@ function setMaturityHeaderFilterFromDate(dt) {
     });
   }
 
-  async function _readAllProxies(){
-    try {
-      const db = window.cointoolDb || window.dbInstance;
-      if (!db || !db.objectStoreNames || !db.objectStoreNames.contains('proxies')) return [];
-      const rows = await _readStoreInBatches(db, 'proxies');
-      window.wenxen?.perf?.set?.('proxyRecordCount', rows.length);
-      return rows;
-    } catch(e){ return []; }
+  async function _readAllProxies(db) {
+    const rows = await _readStoreInBatches(db, 'proxies');
+    window.wenxen?.perf?.set?.('proxyRecordCount', rows.length);
+    return rows;
   }
 
   // Render-time status: the scanner only flips Maturing→Claimable during a
@@ -1352,7 +1380,7 @@ function setMaturityHeaderFilterFromDate(dt) {
     return `${parts.year} ${LOCAL_MONTHS_SHORT[parts.monthIndex]} ${_pad2(parts.day)}, ${_pad2(hour12)}:${_pad2(parts.minute)} ${ampm}`;
   }
 
-  async function _groupAndChunkProxies(proxies, maxPerBatch){
+  async function _groupAndChunkProxies(proxies, maxPerBatch, rewardOptions = _getCointoolRewardOptions()){
     // Group by (Owner|Salt|EffectiveStatus|Term|MaturityDay) so each batch
     // row contains only proxies maturing on the same calendar day. Otherwise
     // a chunk can mix proxies with different maturities (same Term but
@@ -1391,12 +1419,21 @@ function setMaturityHeaderFilterFromDate(dt) {
 
         let minRank = null;
         let maxRank = null;
+        const rankRuns = [];
+        let rewardFactorTotal = 0;
+        let rewardFactorCount = 0;
         for (const p of chunk) {
           let rank = 0n;
           try { rank = BigInt(p.Rank || '0'); } catch {}
           if (rank <= 0n) continue;
           if (minRank === null || rank < minRank) minRank = rank;
           if (maxRank === null || rank > maxRank) maxRank = rank;
+          const rewardFactor = _cointoolProxyRewardFactor(p, rewardOptions);
+          xenRewards.appendRank(rankRuns, Number(rank), rewardFactor);
+          if (Number.isFinite(rewardFactor) && rewardFactor > 0) {
+            rewardFactorTotal += rewardFactor;
+            rewardFactorCount += 1;
+          }
         }
         const rankRange = minRank !== null
           ? `${minRank.toString()}-${maxRank.toString()}`
@@ -1443,6 +1480,9 @@ function setMaturityHeaderFilterFromDate(dt) {
           Indices: chunk.map(p => Number(p.Index)),
           Mint_id_Start: first.Index,
           Rank_Range: rankRange,
+          Mint_Timestamp: Number(first.Mint_TS) || 0,
+          RankRuns: rankRuns,
+          RewardFactor: rewardFactorCount > 0 ? rewardFactorTotal / rewardFactorCount : 0,
           Maturity_Timestamp: Number(last.Maturity_TS) || 0,
           Maturity_Date_Fmt: matFmt,
           maturityDateOnly: matKey,
@@ -1474,19 +1514,23 @@ function setMaturityHeaderFilterFromDate(dt) {
     return rows;
   }
 
-  async function fetchCointoolRows(){
+  async function fetchCointoolRows(onProgress){
     const maxPerBatch = _getMaxVmuPerTx();
     const cachedRows = await _readCointoolRenderCache(maxPerBatch);
     if (Array.isArray(cachedRows)) {
-      _loadOrBuildCointoolSummaryIndex({ maxPerBatch, allowRebuild: true }).catch(() => {});
       window.wenxen?.perf?.set?.('groupedCointoolRowCount', cachedRows.length);
       window.wenxen?.perf?.set?.('lastCointoolGroupingSource', 'cache');
+      onProgress?.(1, 'Cointool records loaded');
       return cachedRows;
     }
 
-    const all = await _readAllProxies();
-    if (!all.length) return [];
-    const renderData = await _buildCointoolRenderData(all, maxPerBatch);
+    const db = window.cointoolDb || window.dbInstance;
+    if (!db?.objectStoreNames.contains('proxies')) return [];
+    const invalidatedAt = _getRenderCacheInvalidatedAt();
+    const renderData = await _buildCointoolRenderData(db, maxPerBatch, onProgress);
+    if (db !== (window.cointoolDb || window.dbInstance) || invalidatedAt !== _getRenderCacheInvalidatedAt()) {
+      return fetchCointoolRows(onProgress);
+    }
     if (renderData.summary) {
       window._cointoolSummaryIndex = renderData.summary;
       _writeCointoolSummaryIndex(renderData.summary).catch(() => {});
@@ -1734,7 +1778,9 @@ function setMaturityHeaderFilterFromDate(dt) {
 
   // Map a raw XENFT record to the CoinTool row schema
   function mapXenftToRow(x){
-    var cr = Number(x.cRank || 0) || 0;
+    // Prefer the packed on-chain mintInfo values decoded by xenft_scanner;
+    // metadata strings are display fallbacks and may format EAA as a percent.
+    var cr = Number(x.rank || x.cRank || 0) || 0;
     var vm = Number(x.VMUs || 0) || 0;
     var range = (cr && vm) ? (cr + " - " + (cr + vm - 1)) : "";
 
@@ -1760,7 +1806,7 @@ function setMaturityHeaderFilterFromDate(dt) {
       Mint_id_Start: Number(x.Xenft_id || x.tokenId || 0) || (x.Xenft_id || x.tokenId || ""),
       Salt: "",
       Rank_Range: range,
-      Term: x.Term || x.term || "",
+      Term: x.term || x.Term || "",
       VMUs: vm,
       Status: status,
       Actions: acts,
@@ -1780,6 +1826,9 @@ function setMaturityHeaderFilterFromDate(dt) {
       Class: x.Class || "",
       AMP: x.AMP || "",
       "EAA (%)": x["EAA (%)"] || "",
+      rank: cr,
+      amp: x.amp !== undefined && x.amp !== null && x.amp !== '' ? Number(x.amp) : undefined,
+      eaa: x.eaa !== undefined && x.eaa !== null && x.eaa !== '' ? Number(x.eaa) : undefined,
       "XEN Burned": x["XEN Burned"] || "",
 
       // data used by calendar filter
@@ -1787,14 +1836,18 @@ function setMaturityHeaderFilterFromDate(dt) {
     };
   }
 
-  async function fetchStakeXenftRows(){
+  async function fetchStakeXenftRows(onProgress){
     if (!window.xenftStake || typeof window.xenftStake.getAll !== "function") return [];
     let db = null;
     try {
       if (typeof window.xenftStake.reconcile === "function") {
         const now = Date.now();
         if (!window.__xenftStakeReconcilePromise && (!window.__xenftStakeReconcileAt || now - window.__xenftStakeReconcileAt > 120000)) {
-          window.__xenftStakeReconcilePromise = window.xenftStake.reconcile()
+          window.__xenftStakeReconcilePromise = window.xenftStake.reconcile(undefined, (checked, total, attempt, max) => {
+            if (!total) return;
+            const retry = attempt ? ` · Attempt ${attempt} of ${max}` : '';
+            onProgress?.(0.95 * checked / total, `Checking Stake XENFT ownership · ${checked.toLocaleString()} / ${total.toLocaleString()}${retry}`);
+          })
             .then(result => {
               window.__xenftStakeReconcileAt = Date.now();
               return result;
@@ -1807,6 +1860,7 @@ function setMaturityHeaderFilterFromDate(dt) {
         }
         if (window.__xenftStakeReconcilePromise) await window.__xenftStakeReconcilePromise;
       }
+      onProgress?.(0.95, 'Loading Stake XENFT balances');
       db = await window.xenftStake.openDB();
       var rows = await window.xenftStake.getAll(db);
       if (Array.isArray(rows)) {
@@ -1848,7 +1902,8 @@ function setMaturityHeaderFilterFromDate(dt) {
       Est_XEN: 0, // This will be calculated by main_app.js's estimateXENForRow
       Rank_Range: 'N/A',
       Salt: 'N/A',
-      stakedAmount: s.amount, // For Est. XEN calculation
+      stakedAmount: s.amount,
+      amountWei: s.amountWei,
       apy: s.apy, // For Est. XEN calculation
       Start_Timestamp: startTs,
       Maturity_Timestamp: s.maturityTs,
@@ -1858,8 +1913,11 @@ function setMaturityHeaderFilterFromDate(dt) {
   }
 
 
+  let calendarUpdateGeneration = 0;
+
   // Unified calendar (sum VMUs across both) — accurate, clickable, and no clipping
   async function updateUnifiedCalendar(){
+    const updateGeneration = ++calendarUpdateGeneration;
     const calendarStarted = performance?.now?.() || Date.now();
     // Build YYYY-MM-DD -> total VMUs using the *same date your table shows*
     const dateMap = Object.create(null);
@@ -1931,7 +1989,7 @@ function setMaturityHeaderFilterFromDate(dt) {
 
     if (Array.isArray(window._allUnifiedRows) && window._allUnifiedRows.length) {
       window._allUnifiedRows.forEach(addFromRow);
-    } else {
+    } else if (!window.__wenxenInitialDataLoading) {
       const ctRows = useCointoolDaySummary ? [] : await fetchCointoolRows();
       const xfRows = await fetchXenftRows();
       const stakeXfRows = await fetchStakeXenftRows();
@@ -1948,30 +2006,21 @@ function setMaturityHeaderFilterFromDate(dt) {
     function setMaturityHeaderFilterFromYearMonth(year, monthIndex) {
       const months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
       const txt = `${year} ${months[Math.max(0, Math.min(11, monthIndex))]}`;
-      setHeaderFilterTextDebounced("Maturity_Date_Fmt", txt);
-      try { window.cointoolTable?.refreshFilter(); } catch (_) {}
+      applyCalendarFilter(txt);
     }
+
+    // A newer refresh may finish while this one is awaiting IndexedDB reads.
+    // Only the newest calculation is allowed to replace the visible counts.
+    if (updateGeneration !== calendarUpdateGeneration) return;
 
     window.calendarController?.update?.(dateMap, {
       firstDayOfWeek: 1,
       hideOtherMonthDays: true,
-      onDateClick: function(dt) {
-        try { setMaturityHeaderFilterFromDate(dt); } catch(_) {}
-      },
       onDateChange: function(dt) {
         try { setMaturityHeaderFilterFromDate(dt); } catch(_) {}
       },
       onClear: function() {
-        try {
-          const input = document.querySelector(
-            '.tabulator-col[tabulator-field="Maturity_Date_Fmt"] .tabulator-header-filter input'
-          );
-          if (input) {
-            input.value = "";
-            input.dispatchEvent(new Event("input",  { bubbles: true }));
-            input.dispatchEvent(new Event("change", { bubbles: true }));
-          }
-        } catch(_) {}
+        applyCalendarFilter('');
       },
       onMonthYearChange: function(year, monthIndex) {
         try { setMaturityHeaderFilterFromYearMonth(year, monthIndex); } catch(_) {}
@@ -2086,6 +2135,11 @@ function setMaturityHeaderFilterFromDate(dt) {
     window.__refreshUnifiedInFlight = (async () => {
       window.__wenxenInitialDataLoading = true;
       window.__wenxenUnifiedDataReady = false;
+      _setLocalLoadProgress(1, 'Preparing local data...', true);
+      const elapsedTimer = setInterval(() => {
+        const elapsed = document.getElementById('summaryLoadingElapsed');
+        if (elapsed) elapsed.textContent = `${Math.floor((performance.now() - refreshStarted) / 1000)}s elapsed`;
+      }, 1000);
       try { window.summaryOption2?.requestRefresh?.(); } catch(_) {}
 
       try {
@@ -2095,6 +2149,7 @@ function setMaturityHeaderFilterFromDate(dt) {
           _loadOrBuildCointoolSummaryIndex({ allowRebuild: false }).catch(() => null),
           _loadExistingNonCointoolSummaryIndexes().catch(() => false)
         ]);
+        _setLocalLoadProgress(10, 'Reading saved records...');
         if (earlyCointoolSummary || earlyOtherSummaries) {
           try { if (typeof updateSummaryStats === "function") updateSummaryStats(); } catch(_) {}
           try { updateXenftSummaryLine(); } catch(_) {}
@@ -2104,19 +2159,43 @@ function setMaturityHeaderFilterFromDate(dt) {
           try { window.summaryOption2?.requestRefresh?.(); } catch(_) {}
         }
 
+        const tasks = {
+          cointool: { weight: 45, label: 'Reading Cointool records' },
+          xenft: { weight: 12, label: 'Reading XENFT records' },
+          stakeXenft: { weight: 12, label: 'Reading Stake XENFT records' },
+          stake: { weight: 9, label: 'Reading stakes' }
+        };
+        const reportLoad = (key, fraction, label) => {
+          const task = tasks[key];
+          task.fraction = Math.max(task.fraction || 0, Math.min(1, fraction));
+          if (label) task.label = label;
+          const all = Object.values(tasks);
+          const percent = 10 + all.reduce((sum, item) => sum + item.weight * (item.fraction || 0), 0);
+          // A completed task must not mask a slower sibling.
+          const active = all.find(item => item.fraction !== 1);
+          _setLocalLoadProgress(percent, active?.label || 'Building local summaries');
+        };
+        const trackLoad = async (key, fetchRows) => {
+          const rows = await fetchRows((fraction, label) => reportLoad(key, fraction, label));
+          reportLoad(key, 1);
+          return rows;
+        };
+
         const [ctRows, xfRows, stakeXfRows, stakeRows] = await Promise.all([
-          fetchCointoolRows(),
-          fetchXenftRows(),
-          fetchStakeXenftRows(),
-          fetchStakeRows()
+          trackLoad('cointool', fetchCointoolRows),
+          trackLoad('xenft', fetchXenftRows),
+          trackLoad('stakeXenft', fetchStakeXenftRows),
+          trackLoad('stake', fetchStakeRows)
         ]);
 
+        _setLocalLoadProgress(89, 'Building local summaries...');
         await _loadOrBuildCointoolSummaryIndex({ allowRebuild: true }).catch(() => null);
 
         const merged = ctRows.map(r => { r.SourceType = "Cointool"; return r; })
           .concat(xfRows.map(mapXenftToRow))
           .concat(stakeXfRows.map(mapStakeXenftToRow))
           .concat(stakeRows.map(mapStakeToRow));
+        _setLocalLoadProgress(92, 'Preparing table rows...');
 
         // Cache an unfiltered snapshot for global stats. Reuse the merged array to
         // avoid cloning hundreds of thousands of rows during startup.
@@ -2132,6 +2211,7 @@ function setMaturityHeaderFilterFromDate(dt) {
         } else {
           await window.cointoolTable.replaceData(merged);
         }
+        _setLocalLoadProgress(97, 'Updating dashboard totals...');
         try { window.updateDashboardEmptyState?.(merged.length); } catch(_) {}
         window.wenxen?.perf?.set?.('lastTableApplyMs', Math.round((performance?.now?.() || Date.now()) - tableApplyStarted));
         window.wenxen?.perf?.set?.('totalUnifiedRowCount', merged.length);
@@ -2147,7 +2227,10 @@ function setMaturityHeaderFilterFromDate(dt) {
         try { updateStakeXenftSummaryLine(); } catch(_) {}
         try { updateStakeSummaryLine(); } catch(_) {}
         try { await updateUnifiedCalendar(); } catch(_) {}
+        _setLocalLoadProgress(99, 'Finishing local data load...');
       } finally {
+        clearInterval(elapsedTimer);
+        _setLocalLoadProgress(100, 'Local data loaded');
         window.__wenxenInitialDataLoading = false;
         window.__wenxenUnifiedDataReady = true;
         window.wenxen?.perf?.set?.('lastUnifiedRefreshMs', Math.round((performance?.now?.() || Date.now()) - refreshStarted));

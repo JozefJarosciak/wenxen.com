@@ -216,6 +216,7 @@ function getChainPrefix(chain) {
           resolve(map);
           return;
         }
+        if (window.progressUI?.scanSignal?.aborted) return reject(window.progressUI.scanSignal.reason);
         const row = normalizeXenftRecord(cursor.value);
         const key = String(row?.tokenId || row?.Xenft_id || "");
         if (key) map.set(key, row);
@@ -278,107 +279,175 @@ function getChainPrefix(chain) {
     });
   }
 
-  // --- LOG SCAN (bulkClaimMintReward -> EndTorrent) ---
-  async function fetchEndTorrentActions(w3OrRpcList, addr, fromBlock) {
-    // If we get an array, try each RPC until one works
-    if (Array.isArray(w3OrRpcList)) {
-      for (const rpc of w3OrRpcList) {
+  // Use separate Web3 instances so a retry cannot switch another request's provider.
+  function createClaimReader(endpoints) {
+    const chainId = Number(window.chainManager?.getCurrentConfig?.()?.id || 1);
+    const contractAddress = getContractAddress();
+    const clients = new Map();
+    const urls = [...new Set(endpoints)];
+    const ui = window.progressUI;
+
+    async function connect(url, retry) {
+      if (clients.has(url)) return clients.get(url);
+      // Fail over promptly when alternatives exist. Allow slower providers
+      // the original timeout on the recovery pass or with a single RPC.
+      const timeout = retry || urls.length === 1 ? 12000 : 4000;
+      const provider = new window.Web3.providers.HttpProvider(url, { timeout });
+      const w3 = new window.Web3(provider);
+      const id = await ui.withRpc(w3, () => w3.eth.getChainId());
+      if (Number(id) !== chainId) throw new Error('Unexpected RPC chain');
+      const client = { w3, contract: new w3.eth.Contract(window.xenftAbi, contractAddress) };
+      clients.set(url, client);
+      return client;
+    }
+
+    return async function readClaims(addr, fromBlock, scannedThrough) {
+      const start = Math.max(0, Number(fromBlock || 0));
+      const failed = new Set();
+      const heads = new Map();
+      async function getHead(url, retry = false) {
+        if (!heads.has(url)) {
+          const { w3 } = await connect(url, retry);
+          const block = Number(await ui.withRpc(w3, () => w3.eth.getBlockNumber()));
+          if (!Number.isSafeInteger(block) || block < start) throw new Error('RPC behind scan range');
+          heads.set(url, block);
+        }
+        return heads.get(url);
+      }
+
+      // Fix a single inclusive upper bound for all requests for this address.
+      let latest;
+      for (const [index, url] of urls.entries()) {
+        if (window.__wenxenScanCancelRequested) return [];
         try {
-          const w3 = new window.Web3(rpc);
-          const result = await fetchEndTorrentActionsWithW3(w3, addr, fromBlock, rpc);
-          if (result !== null) return result;
-        } catch (e) {
-          debugLog(`RPC ${rpc} failed for events, trying next...`);
+          const head = await getHead(url, index === urls.length - 1);
+          if (head < scannedThrough) {
+            failed.add(url);
+            continue;
+          }
+          latest = head;
+          break;
+        } catch {
+          clients.delete(url);
+          failed.add(url);
         }
       }
-      debugLog('No RPC could fetch EndTorrent events. Events not critical for display.');
-      return [];
-    } else {
-      // Single web3 instance
-      return fetchEndTorrentActionsWithW3(w3OrRpcList, addr, fromBlock, 'current');
-    }
-  }
-  
-  async function fetchEndTorrentActionsWithW3(w3, addr, fromBlock, rpcName) {
-    const c = new w3.eth.Contract(window.xenftAbi, getContractAddress());
-    let latest;
-    try {
-      latest = await w3.eth.getBlockNumber();
-    } catch (e) {
-      debugLog(`RPC ${rpcName} can't get block number`);
-      return null;
-    }
-    
-    const start = Math.max(0, Number(fromBlock || 0));
-    let events = [];
-    
-    try {
-      // Skip if range too large
-      if (latest - start > 1000000) {
-        debugLog('Range too large for EndTorrent events, skipping.');
-        return [];
-      }
-      
-      // Try reasonable chunk size first
-      let CHUNK_SIZE = 50000;
-      let currentBlock = start;
-      let failedChunks = 0;
-      
-      while (currentBlock < latest && failedChunks < 2) {
-        const toBlock = Math.min(currentBlock + CHUNK_SIZE - 1, latest);
-        
-        try {
-          const chunkEvents = await c.getPastEvents("EndTorrent", {
-            filter: { user: addr },
-            fromBlock: currentBlock,
-            toBlock: toBlock
-          });
-          events.push(...chunkEvents);
-          failedChunks = 0; // Reset on success
-        } catch (chunkError) {
-          // If it's a range limit error, try smaller chunks
-          if (chunkError.message && (chunkError.message.includes('413') || chunkError.message.includes('range'))) {
-            if (CHUNK_SIZE > 100) {
-              CHUNK_SIZE = Math.floor(CHUNK_SIZE / 10); // Reduce chunk size
-              debugLog(`Reducing chunk size to ${CHUNK_SIZE} blocks`);
-              continue; // Retry same range with smaller chunk
+      if (latest === undefined) throw new Error('No working RPC for XENFT claims');
+      if (latest - start > 1000000) return [];
+
+      // A worker owns one endpoint. Failed items stay pending for another
+      // endpoint, and indexed results preserve order regardless of response time.
+      async function readInOrder(items, label, read, { total, unit, optional = false }) {
+        // Give the newest range to the provider that supplied the head.
+        const pending = items.map((item, index) => ({ item, index }));
+        const results = new Array(items.length);
+        const unavailable = new Set(failed);
+        const busy = new Set();
+        let retried = false;
+        let completed = 0;
+        let retries = 0;
+        function report(n = 0) {
+          completed += n;
+          const detail = retries ? `${unit} · ${retries} ${retries === 1 ? 'retry' : 'retries'}` : unit;
+          ui.setStage('verifying', label, completed, total, detail);
+        }
+        report();
+        async function worker() {
+          while (pending.length && !window.__wenxenScanCancelRequested) {
+            // Replace a failed provider immediately, even when other workers
+            // are still waiting for their own responses.
+            const url = urls.find(candidate => !unavailable.has(candidate) && !busy.has(candidate));
+            if (!url) return;
+            busy.add(url);
+            const job = pending.pop();
+            try {
+              const head = await getHead(url, retried);
+              results[job.index] = await read(clients.get(url), job.item, head, report);
+            } catch {
+              unavailable.add(url);
+              heads.delete(url);
+              clients.delete(url);
+              pending.push(job);
+              retries++;
+              report();
+            } finally {
+              busy.delete(url);
             }
           }
-          failedChunks++;
-          debugLog(`RPC ${rpcName} failed chunk ${currentBlock}-${toBlock}`);
-          
-          // This RPC doesn't work well, signal to try another
-          if (failedChunks >= 2) {
-            return null;
+        }
+        while (pending.length) {
+          if (window.__wenxenScanCancelRequested) return [];
+          const available = urls.filter(url => !unavailable.has(url));
+          if (!available.length) {
+            if (!retried) {
+              retried = true;
+              unavailable.clear();
+              continue;
+            }
+            if (optional) return results;
+            throw new Error('RPCs exhausted during ' + label);
+          }
+          await Promise.all(available.slice(0, Math.min(4, pending.length)).map(worker));
+        }
+        return results;
+      }
+
+      async function readRange(client, range, head, report) {
+        const { contract } = client;
+        if (head < range.end) throw new Error('RPC behind requested block');
+        let size = range.end - range.start + 1;
+        for (let block = range.start; block <= range.end;) {
+          if (window.__wenxenScanCancelRequested) throw new Error('Scan stopped');
+          const end = Math.min(block + size - 1, range.end);
+          try {
+            const logs = await ui.withRpc(contract, () => contract.getPastEvents('EndTorrent', {
+              filter: { user: addr }, fromBlock: block, toBlock: end
+            }));
+            if (!Array.isArray(logs)) throw new Error('Invalid log response');
+            // Keep completed subranges if the next request needs another RPC.
+            range.events.push(...logs);
+            range.start = end + 1;
+            report(end - block + 1);
+            block = end + 1;
+          } catch (error) {
+            if (size <= 100 || !/413|range|too many results|response size/i.test(error.message)) throw error;
+            size = Math.max(100, Math.floor(size / 10));
           }
         }
-        
-        currentBlock = toBlock + 1;
+        return range.events;
       }
-      
-      debugLog(`RPC ${rpcName} fetched ${events.length} EndTorrent events`);
-    } catch (e) {
-      debugLog(`RPC ${rpcName} doesn't support getPastEvents`);
-      return null;
-    }
-    
-    // Decorate with block timestamps and normalized action objects
-    const actions = [];
-    for (const ev of events) {
-      let ts = 0;
-      try { const b = await w3.eth.getBlock(ev.blockNumber); ts = Number(b.timestamp) || 0; } catch {}
-      const tokenId = String(ev?.returnValues?.tokenId ?? "");
-      const to = String(ev?.returnValues?.to ?? "");
-      actions.push({
-        type: "bulkClaimMintReward",
-        tokenId: tokenId,
-        to: to,
-        hash: ev?.transactionHash || "",
-        timeStamp: ts,
-        blockNumber: ev.blockNumber
+
+      const ranges = [];
+      const span = latest - start + 1;
+      const workers = Math.min(4, urls.length, Math.ceil(span / 25000));
+      const size = Math.min(50000, Math.ceil(span / workers));
+      for (let block = start; block <= latest; block += size) {
+        ranges.push({ start: block, end: Math.min(block + size - 1, latest), events: [] });
+      }
+      const batches = await readInOrder(ranges, 'Checking XENFT claim events', readRange, {
+        total: span, unit: 'blocks checked'
       });
-    }
-    return actions;
+      const events = batches.flat();
+      if (!events.length || window.__wenxenScanCancelRequested) return [];
+
+      // Multiple claims in a block share one timestamp lookup.
+      const blocks = [...new Set(events.map(event => event.blockHash || event.blockNumber))];
+      const timestamps = await readInOrder(blocks, 'Reading claim timestamps', async ({ w3 }, block, head, report) => {
+        const result = await ui.withRpc(w3, () => w3.eth.getBlock(block));
+        if (!result) throw new Error('Missing claim block');
+        report(1);
+        return Number(result.timestamp) || 0;
+      }, { total: blocks.length, unit: 'timestamps read', optional: true });
+      const byBlock = new Map(blocks.map((block, index) => [block, timestamps[index]]));
+      return events.map(event => ({
+        type: 'bulkClaimMintReward',
+        tokenId: String(event.returnValues?.tokenId ?? ''),
+        to: String(event.returnValues?.to ?? ''),
+        hash: event.transactionHash || '',
+        timeStamp: byBlock.get(event.blockHash || event.blockNumber) || 0,
+        blockNumber: event.blockNumber
+      }));
+    };
   }
 
   // xenft_scanner.js — persistent RPC warning popup
@@ -444,7 +513,7 @@ function getChainPrefix(chain) {
       if (!rpc) continue;
       try {
         const w3 = new Web3(rpc);
-        await w3.eth.getChainId();
+        await window.progressUI.withRpc(w3, () => w3.eth.getChainId());
         // NEW: remember which RPC we're using for XENFT scanning
         window._activeXenftRpc = rpc;
         return new w3.eth.Contract(window.xenftAbi, xenftAddress);
@@ -550,13 +619,14 @@ function getChainPrefix(chain) {
     const chainId = window.chainManager?.getCurrentConfig()?.id || 1;
 
     if (window.explorerApiClient?.fetchTokenNftTxs) {
-      return window.explorerApiClient.fetchTokenNftTxs({
+      return window.progressUI.waitForScan(() => window.explorerApiClient.fetchTokenNftTxs({
+        signal: window.progressUI.scanSignal,
         address: userAddress,
         contractAddress: contractAddr,
         startBlock,
         endBlock,
         apiKey
-      });
+      }));
     }
 
     // Use Etherscan V2 multichain API for all chains
@@ -614,7 +684,7 @@ function getChainPrefix(chain) {
   }
 
   // --- Improved XENFT scanning using chunked incremental approach ---
-  async function scanEventBased(addr, etherscanApiKey, forceRescan = false) {
+  async function scanEventBased(addr, etherscanApiKey, existingByTokenId, forceRescan = false) {
     const currentChain = window.chainManager?.getCurrentChain?.() || 'ETHEREUM';
     // Starting chunked incremental scan
 
@@ -648,12 +718,14 @@ function getChainPrefix(chain) {
       // Get current block using Web3 directly
       const rpcEndpoints = window.chainManager?.getRPCEndpoints() || [getDefaultRpc()];
       let currentBlock;
+      const ui = window.progressUI;
+      ui?.setStage('fetching', 'Reading latest block');
 
       // Try to get current block from any working RPC
       for (const rpc of rpcEndpoints) {
         try {
           const w3 = new Web3(rpc);
-          currentBlock = await w3.eth.getBlockNumber();
+          currentBlock = await window.progressUI.withRpc(w3, () => w3.eth.getBlockNumber());
           break;
         } catch (e) {
           console.warn(`[XENFT] Failed to get block number from ${rpc}:`, e.message);
@@ -666,9 +738,8 @@ function getChainPrefix(chain) {
       }
 
       if (safeStartBlock > currentBlock) {
-        if (window.progressUI) {
-          window.progressUI.setStage(`No new blocks to scan for ${addr}`, 1, 1);
-        }
+        ui?.setSource();
+        ui?.setStage('complete', 'No new blocks to scan');
         return [];
       }
 
@@ -682,20 +753,14 @@ function getChainPrefix(chain) {
       const totalChunks = Math.ceil((currentBlock - safeStartBlock + 1) / CHUNK_SIZE);
       let chunkIndex = 0;
 
-      // Initialize progress UI
-      if (window.progressUI) {
-        window.progressUI.setStage(`Starting chunked scan: ${totalChunks} chunks to process`, 0, totalChunks);
-      }
+      ui?.setSource('Explorer', 'Etherscan');
 
       for (let blockStart = safeStartBlock; blockStart <= currentBlock; blockStart += CHUNK_SIZE) {
         const blockEnd = Math.min(blockStart + CHUNK_SIZE - 1, currentBlock);
         chunkIndex++;
 
-        // Update progress UI
-        const progressPercent = Math.round((chunkIndex / totalChunks) * 100);
-        if (window.progressUI) {
-          window.progressUI.setStage(`Scanning blocks ${blockStart}-${blockEnd} (chunk ${chunkIndex}/${totalChunks})`, chunkIndex, totalChunks);
-        }
+        const detail = `Blocks ${blockStart}–${blockEnd} · ${allTransfers.length.toLocaleString()} transfers found`;
+        ui?.setStage('fetching', 'Fetching transfer history', chunkIndex - 1, totalChunks, detail);
 
         debugLog(`[XENFT] Fetching chunk ${chunkIndex}/${totalChunks}: blocks ${blockStart}-${blockEnd}`);
         try {
@@ -708,12 +773,9 @@ function getChainPrefix(chain) {
             // Save progress after each chunk
             const lastTx = chunkTransfers[chunkTransfers.length - 1];
             await saveProcessProgress(db, addr, chunkIndex, lastTx.hash, totalProcessed + chunkTransfers.length);
-
-            // Update progress with transfer count
-            if (window.progressUI) {
-              window.progressUI.setStage(`Found ${allTransfers.length} transfers so far (chunk ${chunkIndex}/${totalChunks})`, chunkIndex, totalChunks);
-            }
           }
+          ui?.setStage('fetching', 'Fetching transfer history', chunkIndex, totalChunks,
+            `${allTransfers.length.toLocaleString()} transfers found`);
 
           // Update scan state with the highest block processed
           await saveScanState(db, addr, blockEnd, Math.max(lastTransactionBlock, blockEnd), forceRescan);
@@ -724,6 +786,7 @@ function getChainPrefix(chain) {
           }
 
         } catch (error) {
+          ui?.scanSignal?.throwIfAborted();
           // Continue with next chunk on non-fatal errors
           if (!error.message.includes('timeout') && !error.message.includes('network')) {
             continue;
@@ -735,9 +798,9 @@ function getChainPrefix(chain) {
       // Process transfers to find currently owned tokens
       const ownedTokens = new Set();
 
-      if (window.progressUI) {
-        window.progressUI.setStage(`Processing ${allTransfers.length} transfers to determine ownership`, totalChunks, totalChunks);
-      }
+      ui?.setSource();
+      ui?.setStage('processing', 'Determining XENFT ownership', null, null,
+        `${allTransfers.length.toLocaleString()} transfers`);
 
       // Process transfers chronologically to track ownership
       for (const transfer of allTransfers) {
@@ -761,7 +824,7 @@ function getChainPrefix(chain) {
       // existing tokens in the database for status updates (like claims)
       if (tokenIds.length === 0 && !forceRescan) {
         debugLog(`[XENFT] No new transfers found - checking database for tokens needing refresh`);
-        const existingTokens = await getAll(db);
+        const existingTokens = Array.from(existingByTokenId.values());
         const now = Math.floor(Date.now() / 1000);
         const REFRESH_WINDOW_DAYS = 7;
         const REFRESH_WINDOW_SECONDS = REFRESH_WINDOW_DAYS * 24 * 60 * 60;
@@ -799,6 +862,7 @@ function getChainPrefix(chain) {
       return tokenIds.sort((a, b) => Number(a) - Number(b));
 
     } catch (error) {
+      window.progressUI.scanSignal?.throwIfAborted();
       console.error('[XENFT] scanEventBased failed with error:', error);
       console.error('[XENFT] Error details:', {
         message: error.message,
@@ -811,12 +875,7 @@ function getChainPrefix(chain) {
   }
 
   // --- public scan() ---
-  async function scan() {
-    
-    // Show shared progress UI
-    if (window.progressUI) { window.progressUI.show(true); window.progressUI.setType('XENFTs'); }
-    const addressProgressText = document.getElementById("addressProgressText");
-
+  async function scan({ forceRescan = !!document.getElementById('forceRescan')?.checked } = {}) {
     // Uses same inputs UI as Cointool settings
     const addressEl = document.getElementById("ethAddress");
     const rpcEl = document.getElementById("customRPC");
@@ -831,18 +890,28 @@ function getChainPrefix(chain) {
 
     const addresses = window.splitMultiLineValue ? window.splitMultiLineValue(addressInput, 'address') : addressInput.split(/\s+|\n+/).map(s=>s.trim()).filter(Boolean);
 
+    const ui = window.progressUI;
+    ui?.show(true);
+    ui?.setType('XENFTs');
+    ui?.setStage('preparing', 'Connecting to XENFT RPC');
     let contract;
     try { contract = await getWorkingContract(rpcEndpoints); }
-    catch { alert("Could not connect to any RPC."); return; }
+    catch {
+      if (!window.__scanUnifiedActive) ui?.show(false);
+      if (window.__wenxenScanCancelRequested) return;
+      alert("Could not connect to any RPC.");
+      return;
+    }
 
     const db = await openDB();
-    const progress = document.getElementById("tokenProgressBar");
-    const tokenProgressText = document.getElementById("tokenProgressText");
-    if (progress) { progress.value = 0; progress.max = 100; }
+    const readClaims = createClaimReader(rpcEndpoints);
+    const existingByTokenId = await getTokenMap(db);
+    let incompleteClaims = 0;
 
     for (let i = 0; i < addresses.length; i++) {
+      if (window.__wenxenScanCancelRequested) return;
       const addr = addresses[i];
-      if (window.progressUI) window.progressUI.setAddress(i+1, addresses.length, addr);
+      ui?.setAddress(i + 1, addresses.length, addr);
       let tokenIds = [];
       // xenft_scanner.js — inside scan(), where tokenIds are fetched per address
       try {
@@ -859,15 +928,10 @@ function getChainPrefix(chain) {
           continue;
         }
 
-        if (window.progressUI) {
-          window.progressUI.setStage(`Using fast ${currentChain} XENFT scanning...`, 1, 1);
-        }
-
         // Use fast event-based scanning for all chains
         try {
           console.log('XENFT Scanner - Calling unified event-based scanner...');
-          const forceRescan = document.getElementById('forceRescan')?.checked || false;
-          const eventTokenIds = await scanEventBased(addr, etherscanApiKey, forceRescan);
+          const eventTokenIds = await scanEventBased(addr, etherscanApiKey, existingByTokenId, forceRescan);
           if (eventTokenIds !== null) {
             tokenIds = eventTokenIds;
             console.log(`XENFT Scanner - Event-based scan found ${tokenIds.length} tokens for ${addr} on ${currentChain}`);
@@ -876,6 +940,7 @@ function getChainPrefix(chain) {
             continue;
           }
         } catch (eventScanError) {
+          if (window.__wenxenScanCancelRequested) return;
           console.error('XENFT Scanner - Event-based scan threw error:', eventScanError);
           continue;
         }
@@ -892,11 +957,8 @@ function getChainPrefix(chain) {
         continue;
       }
 
-      if (progress) { progress.max = tokenIds.length || 100; progress.value = 0; }
-
       // Get process progress for crash recovery
       let processProgress = null;
-      const forceRescan = !!document.getElementById('forceRescan')?.checked;
       if (!forceRescan) {
         processProgress = await getProcessProgress(db, addr);
       } else {
@@ -914,11 +976,11 @@ function getChainPrefix(chain) {
       }
 
       const tokensToProcess = tokenIds.slice(startFromIndex);
-      const existingByTokenId = await getTokenMap(db);
       let processed = startFromIndex;
       let _startedAt = Date.now();
       let _lastUi = 0;
       for (const tokenId of tokensToProcess) {
+        if (window.__wenxenScanCancelRequested) return;
         try {
           const tokenKey = String(tokenId);
           const existing = existingByTokenId.get(tokenKey) || await getByTokenId(db, tokenKey);
@@ -1002,16 +1064,17 @@ function getChainPrefix(chain) {
             try {
               const w3 = new Web3(rpc);
               const c  = new w3.eth.Contract(window.xenftAbi, xenftContractAddress);
+              ui?.setStage('processing', 'Reading XENFT details', processed, tokenIds.length, `Token #${tokenId}`);
               
               // First check if token exists by checking vmuCount (like Python code)
               let vmuCount = 0;
               try {
                 console.log(`XENFT Scanner - Checking vmuCount for token ${tokenId} on ${rpc}`);
-                vmuCount = await c.methods.vmuCount(tokenId).call();
+                vmuCount = await window.progressUI.withRpc(c, () => c.methods.vmuCount(tokenId).call());
                 console.log(`XENFT Scanner - Token ${tokenId} has vmuCount: ${vmuCount}`);
               } catch (e) {
                 console.log(`Token ${tokenId} vmuCount check failed: ${e.message}`);
-                break; // Token doesn't exist, no point trying other RPCs
+                continue; // A failed call does not establish that the token is missing.
               }
               
               // Only process if vmuCount > 0 (token exists)
@@ -1020,13 +1083,18 @@ function getChainPrefix(chain) {
                 break;
               }
               
-              const tokenUri = await c.methods.tokenURI(tokenId).call();
+              // Drain both reads on this provider before trying another one.
+              const [uriResult, infoResult] = await Promise.allSettled([
+                ui.withRpc(c, () => c.methods.tokenURI(tokenId).call()),
+                ui.withRpc(c, () => c.methods.mintInfo(tokenId).call())
+              ]);
+              if (uriResult.status === 'rejected' || infoResult.status === 'rejected') continue;
+              const tokenUri = uriResult.value;
               const tokenData = extractTokenData(tokenUri);
               const xenftId = tokenData.name ? tokenData.name.split('#').pop().trim() : tokenId;
               
               // Use tokenId directly for mintInfo, like in Python code
-              const mintInfoRaw = await c.methods.mintInfo(tokenId).call();
-              const mintInfo = decodeMintInfo(mintInfoRaw);
+              const mintInfo = decodeMintInfo(infoResult.value);
 
               // DEBUG: Track specific token
               if (XENFT_DEBUG && (tokenId == 64010 || tokenId == 64091)) {
@@ -1049,7 +1117,7 @@ function getChainPrefix(chain) {
               // Get xenBurned value like Python code
               let xenBurned = 0;
               try {
-                xenBurned = await c.methods.xenBurned(tokenId).call();
+                xenBurned = await window.progressUI.withRpc(c, () => c.methods.xenBurned(tokenId).call());
               } catch (e) {
                 console.log(`Failed to get xenBurned for token ${tokenId}`);
               }
@@ -1102,6 +1170,7 @@ function getChainPrefix(chain) {
                 });
               }
 
+              if (window.__wenxenScanCancelRequested) return;
               await save(db, detail);
               existingByTokenId.set(String(detail.tokenId || detail.Xenft_id), detail);
 
@@ -1126,15 +1195,14 @@ function getChainPrefix(chain) {
           console.warn("Failed token", tokenId, e);
         } finally {
           processed++;
-          if (progress) progress.value = processed;
           const now = Date.now();
-          if (now - _lastUi > 300) {
-            if (window.progressUI) window.progressUI.setStage('Processing XENFTs', processed, tokenIds.length);
+          if (now - _lastUi > 300 || processed === tokenIds.length) {
+            ui?.setStage('processing', 'Reading XENFT details', processed, tokenIds.length, `Token #${tokenId}`);
             const elapsed = (now - _startedAt) / 1000;
             const rate = processed / Math.max(1, elapsed);
             const remain = Math.max(0, tokenIds.length - processed);
             const eta = rate > 0 ? remain / rate : 0;
-            if (window.progressUI) window.progressUI.setEta(eta);
+            ui?.setEta(eta);
             _lastUi = now;
           }
         }
@@ -1143,9 +1211,8 @@ function getChainPrefix(chain) {
       // After processing all tokens for this address, scan for EndTorrent (claim) events
       try {
         debugLog(`[XENFT DEBUG] ========== Starting EndTorrent Event Scan for ${addr} ==========`);
-        if (window.progressUI) {
-          window.progressUI.setStage('Scanning for claim events...', 1, 1);
-        }
+        ui?.setSource();
+        ui?.setStage('verifying', 'Checking XENFT claim events');
 
         // Use the same scan state to determine where to start scanning for events
         const scanState = await getScanState(db, addr);
@@ -1159,8 +1226,8 @@ function getChainPrefix(chain) {
 
         debugLog(`[XENFT DEBUG] EndTorrent scan - Starting from block:`, startBlock, `(deployment: ${deploymentBlock}, lastTx: ${lastTransactionBlock})`);
 
-        // Try all RPCs for event fetching
-        const actions = await fetchEndTorrentActions(rpcEndpoints, addr, startBlock);
+        const actions = await readClaims(addr, startBlock, scanState?.lastScannedBlock || 0);
+        if (window.__wenxenScanCancelRequested) return;
         debugLog(`[XENFT] Found ${actions.length} EndTorrent (claim) events for ${addr}`);
 
         // DEBUG: Log all claim events
@@ -1177,12 +1244,11 @@ function getChainPrefix(chain) {
           // DEBUG: Show which tokens have claim events
           debugLog(`[XENFT DEBUG] Tokens with claim events:`, Object.keys(byToken));
 
-          const rows = await getAll(db);
-          debugLog(`[XENFT DEBUG] Total rows in DB for processing:`, rows.length);
-
-          for (const row of rows) {
+          for (const tid of Object.keys(byToken)) {
+            if (window.__wenxenScanCancelRequested) return;
+            const row = existingByTokenId.get(tid);
+            if (!row) continue;
             if ((row.owner || "").toLowerCase() !== addr.toLowerCase()) continue;
-            const tid = String(row.tokenId || row.Xenft_id || "");
             const acts = byToken[tid] || [];
 
             // DEBUG: Track specific tokens
@@ -1194,7 +1260,9 @@ function getChainPrefix(chain) {
             }
 
             if (acts.length) {
-              row.actions = (row.actions || []).concat(acts);
+              const previous = row.actions || [];
+              const known = new Set(previous.filter(a => a.type === 'bulkClaimMintReward').map(a => a.hash));
+              row.actions = previous.concat(acts.filter(a => !a.hash || !known.has(a.hash)));
               row.latestActionTimestamp = Math.max(
                 ...row.actions.map(x => Number(x.timeStamp || 0))
               );
@@ -1234,13 +1302,14 @@ function getChainPrefix(chain) {
         }
         debugLog(`[XENFT DEBUG] ========== EndTorrent Event Scan Complete ==========`);
       } catch (e) {
-        console.warn("[XENFT] EndTorrent event scan failed:", e);
-        console.error("[XENFT DEBUG] Event scan error details:", e.stack);
+        if (window.__wenxenScanCancelRequested) return;
+        incompleteClaims++;
+        debugLog("[XENFT] EndTorrent event scan failed:", e);
       }
     }
 
-    // Call unified refresh if present
-    if (typeof window.refreshUnified === "function") {
+    // The unified scan refreshes once after all selected scanners finish.
+    if (!window.__scanUnifiedActive && typeof window.refreshUnified === "function") {
       try { await window.refreshUnified(); } catch {}
     }
 
@@ -1251,17 +1320,12 @@ function getChainPrefix(chain) {
     }
     debugLog(`[XENFT] Scan completed successfully for all addresses - cleared process progress`);
 
-    tokenProgressText.textContent = "Address scanning complete.";
-    setTimeout(() => {
-      // Only hide the container if we are NOT part of a "Scan All" sequence.
-      if (!window.__scanAllActive) {
-        const at = document.getElementById("addressProgressText");
-        const tt = document.getElementById("tokenProgressText");
-        if (at) at.textContent = "";
-        if (tt) tt.textContent = "";
-        window.progressUI?.show(false);
-      }
-    }, 2000);
+    ui?.setSource();
+    if (incompleteClaims) {
+      showPersistentToast(`XENFT claim checks failed for ${incompleteClaims} of ${addresses.length} addresses. Check your RPCs and scan again.`);
+    }
+    ui?.setStage('complete', incompleteClaims ? 'XENFT claim checks incomplete' : 'XENFT scan complete');
+    if (!window.__scanUnifiedActive) setTimeout(() => ui?.show(false), 1200);
 
   }
 

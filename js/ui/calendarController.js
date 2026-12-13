@@ -8,7 +8,6 @@
   let options = {
     firstDayOfWeek: 1,
     hideOtherMonthDays: true,
-    onDateClick: null,
     onDateChange: null,
     onClear: null,
     onMonthYearChange: null,
@@ -99,7 +98,6 @@
     if (options.hideOtherMonthDays && isOtherMonth) {
       dayElem.style.visibility = "hidden";
       dayElem.style.pointerEvents = "none";
-      dayElem.onclick = null;
       return;
     }
 
@@ -107,11 +105,6 @@
     dayElem.style.pointerEvents = "";
     dayElem.style.position = "relative";
     dayElem.style.overflow = "visible";
-
-    dayElem.onclick = function () {
-      autoSelectedToday = false;
-      callHandler("onDateClick", dayElem.dateObj || dt, instance);
-    };
 
     const key = buildDayKey(dt);
     dayElem.classList.toggle("today", key === getTodayKey());
@@ -122,27 +115,6 @@
     const badge = document.createElement("span");
     badge.className = "wenxen-calendar-badge";
     badge.textContent = String(count);
-    badge.style.position = "absolute";
-    badge.style.top = "-2px";
-    badge.style.right = "-2px";
-    badge.style.minWidth = "18px";
-    badge.style.height = "18px";
-    badge.style.padding = "0 6px";
-    badge.style.lineHeight = "18px";
-    badge.style.textAlign = "center";
-    badge.style.fontSize = "10px";
-    badge.style.backgroundColor = "#063d85";
-    badge.style.color = "yellow";
-    badge.style.borderRadius = "999px";
-    badge.style.cursor = "pointer";
-    badge.style.whiteSpace = "nowrap";
-    badge.style.zIndex = "2";
-
-    badge.addEventListener("click", function (event) {
-      event.stopPropagation();
-      autoSelectedToday = false;
-      callHandler("onDateClick", dayElem.dateObj || dt, instance);
-    });
 
     dayElem.appendChild(badge);
   }

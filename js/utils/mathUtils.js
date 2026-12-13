@@ -34,7 +34,7 @@ export const mathUtils = {
   calculateAPY(timestamp, genesisTs, secondsInDay = 86400) {
     if (!genesisTs) {
       console.warn('calculateAPY: no genesisTs provided, defaulting to Ethereum mainnet');
-      genesisTs = 1665187200;
+      genesisTs = window.chainManager?.getCurrentConfig()?.constants?.XEN_GENESIS_TIMESTAMP || 1665250163;
     }
     const START = 20;
     const END = 2;
@@ -48,12 +48,7 @@ export const mathUtils = {
   calculateStakeReward(principalWei, apy, termDays) {
     if (!principalWei || !apy || !termDays) return "0";
     try {
-      const BN = window.Web3.utils.toBN;
-      const principal = BN(String(principalWei));
-      // Calculate reward: principal * apy * termDays / (100 * 365)
-      // Keep in BigNumber throughout to avoid floating-point precision loss
-      const rewardWei = principal.mul(BN(String(apy))).mul(BN(String(termDays))).div(BN('36500'));
-      return rewardWei.toString();
+      return xenRewards.stakeYield(BigInt(principalWei), Number(apy), Number(termDays)).toString();
     } catch (error) {
       console.warn('Failed to calculate stake reward:', error);
       return "0";

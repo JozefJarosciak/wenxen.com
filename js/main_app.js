@@ -311,39 +311,15 @@ function extractChainRPCs(json, chainId) {
   }
 }
 
-// Measure latency by making a minimal JSON-RPC call with a short timeout
-async function pingRpcLatency(url, timeoutMs = 4000) {
-  const ctrl = new AbortController();
-  const to = setTimeout(() => ctrl.abort("timeout"), timeoutMs);
-  const t0 = performance.now();
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }),
-      signal: ctrl.signal,
-      mode: "cors",
-    });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    const data = await res.json().catch(() => ({}));
-    if (!data || (data.error && !data.result)) throw new Error(data?.error?.message || "bad jsonrpc");
-    const ms = Math.max(1, Math.round(performance.now() - t0));
-    return { url, ok: true, ms };
-  } catch (e) {
-    return { url, ok: false, ms: Infinity, err: e?.message || String(e) };
-  } finally {
-    clearTimeout(to);
-  }
-}
-
 function uniqueUrls(arr) {
   const seen = new Set();
   const out = [];
   for (const raw of arr) {
     if (!raw) continue;
-    const u = String(raw).trim().replace(/\/+$/,"");
+    const u = String(raw).trim();
     if (!u) continue;
-    if (!seen.has(u)) { seen.add(u); out.push(u); }
+    const id = u.replace(/\/+$/, '');
+    if (!seen.has(id)) { seen.add(id); out.push(u); }
   }
   return out;
 }
@@ -415,168 +391,73 @@ function updateImportProgress({ total, done, active = [], failed = 0 }) {
     txt.textContent = `Scanning RPCs: ${done}/${total} (${pct}%) — ${failed} failed`;
   }
   if (act) {
-    const hosts = active.map(u => { try { return new URL(u).hostname; } catch { return u; } });
+    const hosts = active.map(u => { try { return new URL(u).hostname; } catch { return 'Invalid URL'; } });
     act.textContent = active.length ? `Testing: ${hosts.join(', ')}` : '';
   }
 }
 
-async function importAndRankRPCs() {
-  const btn = document.getElementById("importRpcBtn");
-  const ta  = document.getElementById("customRPC");
-  if (!btn || !ta) return;
+async function importAndRankRPCs(automatic = false) {
+  const btn = document.getElementById('importRpcBtn');
+  const field = document.getElementById('customRPC');
+  const manager = window.chainManager;
+  const health = window.rpcHealth;
+  if (!manager || !health || btn.disabled) return;
 
+  const chain = manager.getCurrentChain();
+  const config = manager.getCurrentConfig();
+  const initial = field.value;
+  const configured = splitMultiLineValue(initial, 'rpc');
   btn.disabled = true;
-  try { btn.setAttribute('aria-busy', 'true'); } catch {}
+  btn.setAttribute('aria-busy', 'true');
   showImportProgress();
-  
-  // Get current chain configuration
-  const currentChain = window.chainManager?.getCurrentChain() || 'ETHEREUM';
-  console.log('Current chain from chainManager:', currentChain);
-  
-  // Call getChainConfig as a function
-  const chainConfig = window.chainManager?.getCurrentConfig?.() || (typeof window.getChainConfig === 'function' ? window.getChainConfig() : { id: 1, name: 'Ethereum' });
-  const chainId = chainConfig.id || 1;
-  const chainName = chainConfig.name || currentChain;
-  
-  console.log(`[RPC Import] Importing RPCs for chain: ${chainName} (ID: ${chainId}), currentChain: ${currentChain}`);
-
-  showImportStatus(`Fetching public ${chainName} RPC list…`);
-
-  // 1) Fetch public RPCs (Chainlist). Fallback to a small known set if needed.
-  let candidates = [];
+  showImportStatus(`Fetching public ${config.name} RPCs…`);
   try {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 10000); // 10 second timeout for chainlist
-
-    const res = await fetch(CHAINLIST_JSON, {
-      mode: "cors",
-      signal: controller.signal
-    });
-    clearTimeout(timeoutId);
-
-    const json = await res.json();
-    candidates = extractChainRPCs(json, chainId);
-  } catch (error) {
-    // Silent fallback on any error including timeout
-  }
-  if (!candidates.length) {
-    // Chain-specific fallbacks
-    if (chainId === 8453) { // Base
-      candidates = [
-        "https://mainnet.base.org",
-        "https://base.publicnode.com",
-        "https://base.meowrpc.com"
-      ];
-      console.log(`[RPC Import] Using Base fallback RPCs: ${candidates.length} candidates`);
-    } else { // Ethereum
-      candidates = [
-        "https://cloudflare-eth.com",
-        "https://rpc.ankr.com/eth",
-        "https://ethereum.publicnode.com"
-      ];
-      console.log(`[RPC Import] Using Ethereum fallback RPCs: ${candidates.length} candidates`);
+    let candidates = [];
+    try {
+      const response = await fetch(CHAINLIST_JSON, { signal: AbortSignal.timeout(10000) });
+      if (response.ok) candidates = extractChainRPCs(await response.json(), config.id);
+    } catch {
+      // The chain's built-in list is also available offline.
     }
-  } else {
-    console.log(`[RPC Import] Found ${candidates.length} RPCs from chainlist for ${chainName}`);
-  }
-
-  // 2) Merge with user-provided list
-  ta.value = normalizeMultiLineValue(ta.value, 'rpc');
-  const userList = splitMultiLineValue(ta.value, 'rpc');
-  let merged = uniqueUrls([...userList, ...candidates]);
-
-  // 3) Probe each RPC concurrently (cap concurrency) with live progress
-  showImportStatus(`Pinging ${merged.length} ${chainName} RPCs for latency (this uses your local network)…`);
-  const results = [];
-  const CONCURRENCY = 3;
-  let index = 0;
-  let done = 0;
-  let failed = 0;
-  const active = new Set();
-  updateImportProgress({ total: merged.length, done, active: Array.from(active), failed });
-  async function worker() {
-    const myIdx = index++;
-    if (myIdx >= merged.length) return;
-    const url = merged[myIdx];
-    active.add(url);
-    updateImportProgress({ total: merged.length, done, active: Array.from(active), failed });
-    const r = await pingRpcLatency(url);
-    active.delete(url);
-    results.push(r);
-    done += 1;
-    if (!r.ok) failed += 1;
-    updateImportProgress({ total: merged.length, done, active: Array.from(active), failed });
-    // keep pulling more until we've consumed all
-    if (index < merged.length) await worker();
-  }
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, merged.length) }, worker));
-
-  // 4) Keep only reachable, sort by latency asc
-  const reachable = results.filter(r => r.ok).sort((a,b) => a.ms - b.ms);
-
-  if (!reachable.length) {
-    showImportStatus("No reachable RPCs found. Try again or check your connection.", "error");
+    if (!candidates.length) candidates = [config.rpcUrls.default, ...config.rpcUrls.fallback];
+    const publicUrls = candidates.filter(url => window.cointool.isUsableRpcUrl(url));
+    const urls = health.available(uniqueUrls([...configured, ...publicUrls]), chain);
+    showImportStatus(`Checking network and latency for ${urls.length} ${config.name} RPCs…`);
+    const results = await health.probe(urls, config.id, updateImportProgress);
+    if (manager.getCurrentChain() !== chain) {
+      showImportStatus('');
+      return;
+    }
+    if (field.value !== initial || document.activeElement === field || window.__scanUnifiedActive ||
+        (automatic && !document.getElementById('rpcAutoRefresh').checked)) {
+      showImportStatus('RPC update skipped because settings changed or a scan started.');
+      return;
+    }
+    const reachable = results.filter(result => result.ok).sort((a, b) => a.ms - b.ms);
+    if (!reachable.length) {
+      showImportStatus('No reachable RPCs found for this network. Your list was kept.', 'error');
+      return;
+    }
+    const ranked = reachable.map(result => result.url);
+    // Automatic refresh keeps custom endpoints even if a single check times out.
+    const sorted = automatic ? uniqueUrls([...ranked.slice(0, 10), ...health.available(configured, chain)]) : ranked;
+    manager.saveRPCEndpoints(sorted, chain);
+    field.value = manager.getRPCEndpoints().join('\n');
+    health.render();
+    validateInputs();
+    showImportStatus(`Found ${ranked.length} working ${config.name} RPCs. Fastest response ${reachable[0].ms} ms.`, 'success');
+  } catch {
+    showImportStatus('Could not refresh RPCs. Try again later.', 'error');
+  } finally {
     hideImportProgress();
+    btn.removeAttribute('aria-busy');
     btn.disabled = false;
-    return;
-  }
-
-  // 5) Write back to textarea (fastest -> slowest), persist, update UI
-  const sorted = reachable.map(r => r.url);
-  const rpcString = sorted.join("\n");
-  ta.value = rpcString;
-  window.__setRpcLastValueForChain?.(currentChain, rpcString);
-  try {
-    // Save to chain-specific key
-    if (window.chainManager) {
-      window.chainManager.saveRPCEndpoints(sorted, currentChain);
-      console.log(`[RPC Save] Saved ${sorted.length} RPCs to chain-specific storage for ${currentChain}`);
-    } else {
-      console.warn(`[RPC Save] Chain manager not available, RPCs not saved`);
-    }
-  } catch (e) {
-    console.error('[RPC Save] Error saving RPCs:', e);
-  }
-  showImportStatus(`Imported ${sorted.length} ${chainName} RPCs. Fastest is ~${reachable[0].ms} ms.`, "success");
-
-  // Re-validate the required field & any feature depending on RPC list
-  if (typeof markValidity === "function") {
-    markValidity("field-customRPC", !!sorted.length);
-  }
-  if (typeof validateInputs === "function") {
-    try { validateInputs(); } catch {}
-  }
-
-  // Complete progress
-  updateImportProgress({ total: 1, done: 1, active: [], failed: 0 });
-  hideImportProgress();
-  try { btn.removeAttribute('aria-busy'); } catch {}
-  btn.disabled = false;
-}
-
-// Check if we should auto-run RPC import on page load
-function checkAutoImportRPCs() {
-  const ta = document.getElementById("customRPC");
-  if (!ta) return;
-  
-  // Get the current RPC list
-  ta.value = normalizeMultiLineValue(ta.value, 'rpc');
-  const rpcList = splitMultiLineValue(ta.value, 'rpc');
-  
-  // Get current chain
-  const currentChain = window.chainManager?.getCurrentChain() || 'ETHEREUM';
-  
-  if (rpcList.length <= 1) {
-    showImportStatus(`RPC import is available for ${window.chainManager?.getCurrentConfig?.()?.name || currentChain}. Use Import RPCs when you want to test public endpoints.`, "info");
   }
 }
 
-// Wire up the button
-window.addEventListener("DOMContentLoaded", () => {
-  const btn = document.getElementById("importRpcBtn");
-  if (btn) btn.addEventListener("click", importAndRankRPCs);
+window.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('importRpcBtn').addEventListener('click', () => importAndRankRPCs());
 });
-
 
 // --- CoinTool + XEN (ETH mainnet) constants used by the Python script ---
 // Chain ID gets updated at scan start
@@ -1203,7 +1084,7 @@ async function sendCointoolTx({ ids, dataHex, salt, w3, action }) {
     try {
       const tx = await executeWithAutoRescan(
         c.methods.f(chunk, dataHex, salt).send({ from: connectedAccount }),
-        `CoinTool ${action || 'claim'} (${chunk.length} VMUs)`
+        `CoinTool ${action || 'claim'} (${chunk.length} VMUs)`, null, 'cointool'
       );
       submitted.push({ tx, ids: chunk.slice() });
     } catch (err) {
@@ -1234,7 +1115,7 @@ async function sendCointoolMintTx({ fIds = [], tIds = [], dataHex, salt, w3 }) {
         const method = methodName === 't_' ? c.methods.t_(chunk, dataHex, salt) : c.methods.f(chunk, dataHex, salt);
         const tx = await executeWithAutoRescan(
           method.send({ from: connectedAccount }),
-          `CoinTool ${label} (${chunk.length} VMUs)`
+          `CoinTool ${label} (${chunk.length} VMUs)`, null, 'cointool'
         );
         submitted.push({ tx, ids: chunk.slice(), label });
       } catch (err) {
@@ -1278,6 +1159,13 @@ function getRpcList() {
 }
 
 function updateCrankStatus(){
+  const note = document.getElementById('mintRankBasis');
+  if (note) {
+    note.textContent = __crankLast.ok
+      ? 'Mint estimates at rank ' + __crankLast.value.toLocaleString()
+      : window.__xenGlobalRank ? 'Mint estimates use the last available rank'
+      : __crankLast.ts ? 'Rank unavailable · Mint estimates excluded' : 'Checking global rank…';
+  }
   const el = document.getElementById("crankStatus");
   if (!el) return;
   if (!__crankLast.ts) { el.textContent = "Not fetched yet."; return; }
@@ -1287,12 +1175,16 @@ function updateCrankStatus(){
     : `Failed to fetch (last attempt ${t})${__crankLast.err ? ` — ${__crankLast.err}` : ""}`;
 }
 
+let rankRequest = 0;
 async function fetchXenGlobalRank(){
+  const request = ++rankRequest;
+  const address = window.chainManager?.getContractAddress('XEN_CRYPTO') || XEN_CRYPTO_ADDRESS;
   const rpcs = getRpcList();
   let lastErr = null;
 
   // Debug logging for chain-specific data
   const currentChain = window.chainManager?.getCurrentChain() || 'ETHEREUM';
+  const stale = () => request !== rankRequest || currentChain !== getCurrentChainKey();
   logStartup(`[Rank] Fetching global rank for ${currentChain}, XEN contract: ${XEN_CRYPTO_ADDRESS}, using ${rpcs.length} RPCs:`, rpcs.slice(0, 3));
 
   for (const rpc of rpcs) {
@@ -1302,31 +1194,36 @@ async function fetchXenGlobalRank(){
         jsonrpc: "2.0",
         id: Date.now(),
         method: "eth_call",
-        params: [{ to: XEN_CRYPTO_ADDRESS, data: GLOBAL_RANK_SELECTOR }, "latest"]
+        params: [{ to: address, data: GLOBAL_RANK_SELECTOR }, "latest"]
       };
       const res = await fetch(rpc, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(body)
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(6500)
       });
       const json = await res.json();
+      if (stale()) return;
       logStartup(`[Rank] RPC ${rpc} response:`, json?.result ? `Success (${json.result})` : `Error: ${json?.error?.message || 'Unknown'}`);
 
       if (json?.result) {
         const num = parseInt(json.result, 16);
-        if (Number.isFinite(num)) {
+        if (Number.isSafeInteger(num) && num > 0) {
+          const changed = num !== window.__xenGlobalRank;
           window.__xenGlobalRank = num;
           __crankLast = { ok:true, value:num, ts:Date.now(), err:null };
           updateCrankStatus();
           logStartup(`[Rank] Successfully fetched ${currentChain} rank: ${num.toLocaleString()} from ${rpc}`);
-          // re-render table estimates
-          try { window.cointoolTable?.redraw?.(true); } catch {}
-          // DO NOT auto-update XEN badge - only manual filter clicks and auto-apply "All" should trigger updates
+          if (changed && window.tableReady && !window.__wenxenInitialDataLoading) {
+            window.cointoolTable?.redraw?.(true);
+            scheduleTableDerivedUpdates('globalRank', { badge: true, summary: true, chart: true });
+          }
           return;
         }
       }
       throw new Error(json?.error?.message || "Bad RPC response");
     } catch (e) {
+      if (stale()) return;
       lastErr = e;
       logStartup(`[Rank] RPC ${rpc} failed:`, e.message);
       // try next RPC
@@ -1441,32 +1338,76 @@ if (window.chainManager) {
 
 
 
-// XEN = VMUs * ( Term * log2(cRankDelta * Term) * AMP )
+// XEN = VMUs * Term * log2(globalRank - cRank) * frozen AMP * (1 + frozen EAA)
 // === Est. XEN helpers & total badge ===
-const OCT8_2022_UTC_MS = Date.UTC(2022, 9, 8, 0, 0, 0, 0); // Oct 8, 2022
-function _daysSinceOct8_2022(){
-  return Math.floor((Date.now() - OCT8_2022_UTC_MS) / 86_400_000);
-}
+function _xenRewardConfig(){
+  let constants = null;
+  try { constants = window.chainManager?.getCurrentConfig?.()?.constants || null; } catch (_) {}
+  if (!constants) {
+    try { constants = window.getChainConfig?.()?.constants || null; } catch (_) {}
+  }
 
+  const genesisTs = Number(constants?.XEN_GENESIS_TIMESTAMP)
+    || (Number(constants?.XEN_GENESIS_DATE_MS) / 1000)
+    || 0;
+  const amplifierStart = Number(constants?.BASE_AMP) || 3000;
+  return { genesisTs, amplifierStart };
+}
 
 function _currentAMP(){
-  const amp = 3000 - _daysSinceOct8_2022();
-  return amp > 0 ? amp : 0;
+  const { genesisTs, amplifierStart } = _xenRewardConfig();
+  if (genesisTs > 0) {
+    const daysSinceGenesis = Math.max(0, Math.floor((Date.now() / 1000 - genesisTs) / 86400));
+    return Math.max(amplifierStart - daysSinceGenesis, 1);
+  }
+  try { return Math.max(Number(window.chainManager?.getCurrentAMP?.()) || 0, 1); } catch (_) {}
+  return 1;
 }
 
+function _ampAtMint(row){
+  const mintTs = xenRewards.mintTime(row);
+  const { genesisTs, amplifierStart } = _xenRewardConfig();
+  if (!Number.isFinite(mintTs) || mintTs <= 0 || genesisTs <= 0 || mintTs < genesisTs) return NaN;
+  const daysSinceGenesis = Math.floor((mintTs - genesisTs) / 86400);
+  return Math.max(amplifierStart - daysSinceGenesis, 1);
+}
 
 // Pull AMP and EAA from the row when available; fall back defensively.
 function _rowAmp(row){
-  const amp = Number(row?.amp ?? row?.AMP);
-  if (Number.isFinite(amp) && amp > 0) return amp;
-  // fallback for legacy rows
+  for (const candidate of [row?.amplifier, row?.Amplifier, row?.amp, row?.AMP]) {
+    if (candidate === undefined || candidate === null || candidate === '') continue;
+    const amp = Number(candidate);
+    if (Number.isFinite(amp) && amp > 0) return amp;
+  }
+  // AMP is frozen by XEN at claimRank time. Legacy Cointool records do not
+  // store it, but their mint timestamp lets us reconstruct it exactly.
+  const reconstructed = _ampAtMint(row);
+  if (Number.isFinite(reconstructed) && reconstructed > 0) return reconstructed;
+  // Last-resort fallback for records with neither stored AMP nor mint time.
   return _currentAMP();
 }
 
 function _rowEaaRate(row){
-  // row.eaa is usually an integer rate (0..100); sometimes "EAA (%)" as string
-  const eaa = Number(row?.eaa ?? row?.["EAA (%)"]);
-  return Number.isFinite(eaa) && eaa >= 0 ? eaa : 0;
+  // Prefer the packed rate. The metadata percentage discards tenths.
+  for (const candidate of [row?.eaaRate, row?.EaaRate, row?.eaa]) {
+    if (candidate === undefined || candidate === null || candidate === '') continue;
+    const eaa = Number(candidate);
+    if (Number.isFinite(eaa) && eaa >= 0) return eaa;
+  }
+
+  // EAA is also frozen at claimRank and is deterministic from the assigned rank.
+  const rank = _parseStartCRank(row);
+  if (Number.isFinite(rank) && rank > 0) return xenRewards.eaa(rank);
+  const percent = parseFloat(row?.['EAA (%)']);
+  return percent >= 0 && percent <= 10 ? Math.round(percent * 10) : 0;
+}
+
+function _rowRewardFactor(row){
+  const stored = Number(row?.RewardFactor ?? row?.rewardFactor);
+  if (Number.isFinite(stored) && stored > 0) return stored;
+  const amp = _rowAmp(row);
+  if (!Number.isFinite(amp) || amp <= 0) return 0;
+  return amp * (1000 + _rowEaaRate(row)) / 1000;
 }
 
 function _parseStartCRank(row){
@@ -1487,66 +1428,67 @@ function stakeEstBreakdown(row) {
   const amount = _stakeAmountWei(row);            // wei (uses amountWei if present)
   const apy = Number(row.apy || 0);
   const termDays = Number(row.Term || row.term || 0);
-  if (amount === 0n || apy <= 0 || termDays <= 0) return null;
+  if (amount === 0n || !Number.isInteger(apy) || apy <= 0 || !Number.isInteger(termDays) || termDays <= 0 || termDays > 1000) return null;
 
-  // reward = floor(amount * APY * termDays / (100 * 365))
-  const reward = (amount * BigInt(Math.floor(apy * 100)) * BigInt(termDays)) / BigInt(100 * 365 * 100);
+  const endedEarly = row.Status === 'Ended Early' || row.status === 'Ended Early';
+  const reward = endedEarly ? 0n : xenRewards.stakeYield(amount, apy, termDays);
   const total  = amount + reward;                 // wei
 
   return { amount, reward, total, apy, termDays, ONE_ETHER };
 }
 
-function estimateXENForRow(row){
+const batchRewardCache = new WeakMap();
 
+function estimateXENForRow(row) {
   if (row?.SourceType === 'Stake' || row?.SourceType === 'Stake XENFT') {
     const b = stakeEstBreakdown(row);
-    return b ? Number(b.total / b.ONE_ETHER) : 0;   // return TOKENS
-
+    return b ? Number(b.total / b.ONE_ETHER) : 0;
   }
 
-  if (Array.isArray(row?.ProxyStates) && row.ProxyStates.length > 0) {
-    const gr = Number(window.__xenGlobalRank || NaN);
-    if (!Number.isFinite(gr)) return 0;
-    const amp = _rowAmp(row);
-    if (amp <= 0) return 0;
-    const eaaFactor = (1000 + _rowEaaRate(row)) / 1000;
+  const gr = Number(window.__xenGlobalRank);
+  if (!Number.isSafeInteger(gr) || gr < 1 || !row) return 0;
+  const term = Number(row.Term ?? row.term);
+  const runs = row.RankRuns;
+  if (Array.isArray(runs) && runs.length) {
+    const cached = batchRewardCache.get(runs);
+    if (cached?.gr === gr && cached.term === term) return cached.total;
+    let total = 0;
+    for (let i = 0; i < runs.length; i += 3) {
+      const factor = runs[i + 2] || Math.round(_rowRewardFactor(row) * 1000);
+      total += xenRewards.mintRange(gr, runs[i], runs[i + 1], term, factor);
+    }
+    batchRewardCache.set(runs, { gr, term, total });
+    return total;
+  }
+
+  if (row.ProxyStates?.length) {
     let total = 0;
     for (const st of row.ProxyStates) {
-      const rank = Number(st?.rank || 0);
-      const term = Number(st?.term || 0);
-      if (!Number.isFinite(rank) || rank <= 0 || !Number.isFinite(term) || term <= 0) continue;
-      const rankDelta = Math.max(gr - rank, 2);
-      const val = Math.log2(rankDelta) * amp * term * eaaFactor;
-      if (Number.isFinite(val) && val > 0) total += val;
+      const factor = _rowRewardFactor({ ...row, ...st, RewardFactor: st.RewardFactor ?? st.rewardFactor ?? 0 });
+      total += xenRewards.mintRange(gr, Number(st.rank), 1, Number(st.term), Math.round(factor * 1000));
     }
-    return Math.floor(total);
+    return total;
   }
 
-  // --- Existing logic for Cointool and regular XENFTs ---
-  const term = Number(row?.Term ?? row?.term) || 0;
-  const vmus = Number(row?.VMUs ?? row?.vmus) || 0;
-  if (term <= 0 || vmus <= 0) return 0;
-
-  const amp = _rowAmp(row);                  // <-- use stored AMP
-  if (amp <= 0) return 0;
-
-  const eaaRate = _rowEaaRate(row);
-  const eaaFactor = (1000 + eaaRate) / 1000; // = 1 when eaaRate = 0
-
-  const start = _parseStartCRank(row);
-  const gr    = Number(window.__xenGlobalRank || NaN);
-  if (!Number.isFinite(start) || !Number.isFinite(gr)) return 0;
-
-  const rankDelta = Math.max(gr - start, 2);
-  const perVMU = Math.log2(rankDelta) * amp * term * eaaFactor;
-
-  const val = vmus * perVMU;
-  return Number.isFinite(val) && val > 0 ? Math.floor(val) : 0;
+  const first = _parseStartCRank(row);
+  const count = Number(row.VMUs ?? row.vmus);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(count) || count < 1) return 0;
+  if (row.SourceType === 'XENFT') {
+    // Torrent stores the first VMU. Later ranks in the transaction can cross an EAA step.
+    const amp = _rowAmp(row);
+    let total = 0;
+    for (let i = 0; i < count;) {
+      const rank = first + i;
+      const size = Math.min(count - i, 100000 - rank % 100000);
+      const rate = i === 0 ? _rowEaaRate(row) : xenRewards.eaa(rank);
+      total += xenRewards.mintRange(gr, rank, size, term, Math.round(amp * (1000 + rate)));
+      i += size;
+    }
+    return total;
+  }
+  // Legacy aggregate records may only have a starting rank.
+  return xenRewards.mintRange(gr, first, count, term, Math.round(_rowRewardFactor(row) * 1000));
 }
-
-
-
-
 
 function formatNumberForMobile(num) {
   const isMobile = window.innerWidth <= 768;
@@ -1769,8 +1711,82 @@ class ImportProgressManager {
 // Global import progress manager
 window.importProgress = new ImportProgressManager();
 
-// Debounce XEN total updates to prevent rapid successive calls
+// Terminal states must survive clock-based status calculations.
+function dashboardStatus(row) {
+  const status = row.Status || row.status;
+  if (status === 'Failed' || status === 'Ended Early') return status;
+  if (Number(row.redeemed) === 1 || status === 'Claimed') return 'Claimed';
+  if (status === 'Unknown' && !row.Maturity_Timestamp && !row.maturityTs) return status;
+  return computeLiveStatus(row);
+}
+
+// The Status column also displays actions. Their labels can change with
+// wallet ownership while the underlying mint status stays the same.
+const dashboardStatusOptions = [
+  'Matured', 'Maturing', 'Claimable', 'Claimed', 'Failed', 'Ended Early',
+  'Mint Missing', 'Mintable', 'Claim/Mint', 'Actionable', 'Claim (partial)', 'Partially Claimed',
+  'Re-claim Failed', 'Claim Stranded', 'Stranded', 'Submitted', 'Claim Rest',
+  'Needs Rescan', 'Unknown'
+];
+
+function needsRescan(row, status) {
+  return status === 'Unknown' && (isLegacyCointoolRow(row) || row.SourceType === 'XENFT');
+}
+
+function matchesDashboardStatus(value, _rowValue, row) {
+  const query = String(value ?? '').trim().toLowerCase();
+  if (!query || query === 'all') return true;
+  const status = dashboardStatus(row);
+  if (query === status.toLowerCase()) return true;
+  switch (query) {
+    case 'matured': return status === 'Claimed' || status === 'Claimable';
+    case 'pending': return status === 'Maturing';
+    case 'ready':
+    case 'claim': return status === 'Claimable';
+    case 'needs rescan': return needsRescan(row, status);
+    case 'missing':
+    case 'mintable':
+    case 'mint missing':
+      if (isNewCointoolBatchRow(row) && status === 'Claimed') {
+        return row.Indices?.some(id => Number.isFinite(Number(id))) || false;
+      }
+      return status === 'Mintable' || (getMintableIdsForRow(row).length > 0 && !getActionableIdsForRow(row).length);
+    case 'actionable':
+    case 'claim/mint':
+      return getMintableIdsForRow(row).length > 0 && getActionableIdsForRow(row).length > 0;
+    case 'submitted':
+    case 'claim rest': {
+      const submission = getLocalClaimSubmissionForRow(row);
+      return !!submission && (query === 'submitted' || !submission.allSubmitted);
+    }
+    case 'claim (partial)': {
+      if (!isCointoolRow(row) || status !== 'Claimable' || row.FailedIds?.length) return false;
+      const actionable = getActionableIdsForRow(row);
+      return actionable.length > 0 && actionable.length < Number(row.VMUs) &&
+        !getMintableIdsForRow(row).length && !getMaturedRecoveredIdsForRow(row).length &&
+        !getLocalClaimSubmissionForRow(row, actionable);
+    }
+    case 'partially claimed':
+    case 're-claim failed':
+    case 'stranded':
+    case 'claim stranded': {
+      const failed = row.FailedIds?.length || 0;
+      const recovered = getMaturedRecoveredIdsForRow(row).length;
+      if (!failed && !recovered) return false;
+      const actionable = getActionableIdsForRow(row).length;
+      if (!actionable && !getMintableIdsForRow(row).length) return false;
+      if (query === 'partially claimed') return !recovered;
+      if (query === 'stranded') return recovered > 0;
+      if (getMintableIdsForRow(row).length) return false;
+      const retry = !recovered && actionable === failed;
+      return query === 're-claim failed' ? retry : !retry;
+    }
+    default: return false;
+  }
+}
+
 let xenBadgeUpdateTimeout = null;
+let xenBadgeRevision = 0;
 
 // Throttle wallet balance updates to prevent spam
 let lastWalletBalanceUpdate = 0;
@@ -1781,120 +1797,39 @@ function logXenBadge(...args) {
 }
 
 async function updateXENTotalBadge(includeWalletBalances = false) {
-  // Debounce rapid calls
+  const revision = ++xenBadgeRevision;
   if (xenBadgeUpdateTimeout) {
     clearTimeout(xenBadgeUpdateTimeout);
   }
 
   xenBadgeUpdateTimeout = setTimeout(async () => {
+    if (!window.tableReady || window.__wenxenInitialDataLoading) return;
     const badge = document.getElementById("estXenTotal");
     if (!badge || typeof cointoolTable === 'undefined' || !cointoolTable) return;
 
-    const activeChip = document.querySelector('.filter-chips .chip.active');
-    const isAllFilterActive = activeChip && (activeChip.dataset.filter === '' || !activeChip.dataset.filter);
+    // Use the same filtered rows as the table, across all pages.
+    const activeData = cointoolTable.getData('active') || [];
+    const filters = cointoolTable.getFilters(true);
+    const hasDate = filters.some(f => f.field === 'Maturity_Date_Fmt' && f.value);
+    const statusFilter = filters.find(f => f.field === 'Status')?.value;
+    syncDashboardChip(statusFilter, hasDate);
+    // Calendar navigation shows outstanding rewards. An explicit status
+    // selection (including Matured or Claimed) takes precedence over that scope.
+    const outstandingOnly = hasDate && !statusFilter;
 
-    const normalizeFilterValue = value => String(value ?? '').trim();
-    const isMeaningfulFilterValue = value => {
-      const text = normalizeFilterValue(value);
-      return text !== '' && text !== 'All';
-    };
-
-    // Check if any filters are currently active (check both programmatic and header filters)
-    let hasActiveFilters = false;
-    let activeHeaderFilters = [];
-    if (cointoolTable) {
-      // Check programmatic filters
-      const programmaticFilters = cointoolTable.getFilters && cointoolTable.getFilters().length > 0;
-      const headerFilters = typeof cointoolTable.getHeaderFilters === 'function'
-        ? (cointoolTable.getHeaderFilters() || [])
-        : [];
-      activeHeaderFilters = headerFilters.filter(filter => isMeaningfulFilterValue(filter?.value));
-
-      // Check header filters by looking at DOM elements
-      const getHeaderFilterValue = (field) => {
-        const root = document.querySelector(`.tabulator-col[tabulator-field="${field}"] .tabulator-header-filter`);
-        const select = root?.querySelector('select');
-        const input = root?.querySelector('input');
-        return select?.value ?? input?.value ?? '';
-      };
-
-      const hasStatusFilter = isMeaningfulFilterValue(getHeaderFilterValue('Status'));
-      const hasMaturityFilter = isMeaningfulFilterValue(getHeaderFilterValue('Maturity_Date_Fmt'));
-      const hasTypeFilter = isMeaningfulFilterValue(getHeaderFilterValue('SourceType'));
-
-      hasActiveFilters = programmaticFilters || activeHeaderFilters.length > 0 || hasStatusFilter || hasMaturityFilter || hasTypeFilter;
-    }
-
-    const activeData = isAllFilterActive && !hasActiveFilters
-      ? (cointoolTable.getData() || [])
-      : (cointoolTable.getData("active") || []);
-
-    // During initial load, wait for substantial data before updating
-    // But allow updates immediately if filters are active (user interaction)
-    const timeSinceLoad = Date.now() - window.pageLoadTime;
-    const isInitialLoadPeriod = timeSinceLoad < 45000;
-    // Changed threshold from 2000 to 0 to support ALL chains regardless of data size
-    // This ensures XEN total displays immediately on all chains, even with just a few rows
-    const hasSubstantialData = activeData.length > 0;
-
-    // Only block if it's initial load period, has small data, AND no active filters
-    if (isInitialLoadPeriod && !hasSubstantialData && !hasActiveFilters) {
-      logXenBadge(`[XEN Badge - main_app.js] ${new Date().toISOString().slice(11,23)} Skipping update - only ${activeData.length} active rows (waiting for full load, no filters active)`);
-      return;
-    }
-
-    // Build detailed filter info for logging
-    let filterInfo = '(no filters)';
-    if (hasActiveFilters) {
-      const filterTypes = [];
-      const programmaticCount = cointoolTable.getFilters ? cointoolTable.getFilters().length : 0;
-      if (programmaticCount > 0) filterTypes.push(`${programmaticCount} programmatic`);
-
-      activeHeaderFilters.forEach(filter => {
-        filterTypes.push(`${filter.field}: ${filter.value}`);
-      });
-
-      filterInfo = `(${filterTypes.join(', ')})`;
-    }
-    const badgeScope = isAllFilterActive && !hasActiveFilters ? 'all table rows' : 'active/filtered rows';
-    logXenBadge(`[XEN Badge - main_app.js] ${new Date().toISOString().slice(11,23)} Updating with ${activeData.length} ${badgeScope} (all pages) ${filterInfo}, includeWalletBalances: ${typeof includeWalletBalances}`);
   let total = 0n;
   const addressBreakdown = {};
 
-  // Process mint/stake data. The All chip represents all historical rows;
-  // date/maturing chips represent pending maturing rows within that filter.
   let countedCount = 0;
   let skippedCount = 0;
   const statusBreakdown = {};
 
-  logXenBadge(`[XEN Badge DEBUG] ========== Starting calculation with ${activeData.length} total filtered rows ==========`);
-  logXenBadge(`[XEN Badge DEBUG] All filter active: ${isAllFilterActive}`);
-
   activeData.forEach((rowData, index) => {
-    const status = rowData.Status || rowData.status || '';
-
-    // Track status distribution for debugging
+    const status = dashboardStatus(rowData);
     statusBreakdown[status] = (statusBreakdown[status] || 0) + 1;
-
-    // Closed rows are excluded only for pending/date filters. The All chip is
-    // historical and should include every mint/stake row the user has tracked.
-    if (!isAllFilterActive && (status === 'Claimed' || status === 'Ended Early' || Number(rowData.redeemed || 0) === 1)) {
+    if (status !== 'Maturing' && status !== 'Claimable' && !(status === 'Claimed' && !outstandingOnly)) {
       skippedCount++;
-      if (index < 5) {
-        logXenBadge(`[XEN Badge DEBUG] Row ${index}: SKIPPED (closed) - Status="${status}", ID=${rowData.ID}, Type=${rowData.SourceType}`);
-      }
       return;
-    }
-
-    // Only filter by "Maturing" status if NOT showing "All" filter
-    // When "All" filter is active, count all visible rows (Maturing, Claimable, etc.)
-    // When specific filters are active (dates, All Maturing), only count Maturing rows
-    if (status !== 'Maturing' && !isAllFilterActive) {
-      skippedCount++;
-      if (index < 5) {
-        logXenBadge(`[XEN Badge DEBUG] Row ${index}: SKIPPED - Status="${status}", ID=${rowData.ID}, Type=${rowData.SourceType}`);
-      }
-      return; // Skip non-maturing rows only when specific filter is active
     }
 
     countedCount++;
@@ -1933,10 +1868,10 @@ async function updateXENTotalBadge(includeWalletBalances = false) {
   });
 
   logXenBadge(`[XEN Badge DEBUG] Status breakdown:`, statusBreakdown);
-  logXenBadge(`[XEN Badge DEBUG] FINAL TOTAL (${isAllFilterActive ? 'all tracked rows' : 'maturing rows only'}): ${total.toString()} XEN`);
+  logXenBadge(`[XEN Badge DEBUG] FINAL TOTAL (${outstandingOnly ? 'outstanding rows' : 'filtered rows'}): ${total.toString()} XEN`);
 
   // Store wallet balances in addressBreakdown for tooltip, but DON'T add to total
-  // The XEN total should only show maturing mints, not current wallet balances
+  // Wallet holdings are separate from the selected mint and stake estimates.
   if (window._cachedWalletBalances) {
     logXenBadge(`[XEN Badge DEBUG] Storing cached wallet balances (NOT adding to total)...`);
     Object.keys(addressBreakdown).forEach(address => {
@@ -1961,15 +1896,8 @@ async function updateXENTotalBadge(includeWalletBalances = false) {
         const walletBalances = await fetchAllWalletBalances();
 
         // Store wallet balances but DON'T add them to the total
-        // The total should only reflect maturing mints, not current wallet holdings
         Object.entries(walletBalances).forEach(([address, balanceWei]) => {
-          if (!addressBreakdown[address]) {
-            addressBreakdown[address] = {
-              xen: 0n,
-              count: 0,
-              walletBalance: 0n
-            };
-          }
+          if (!addressBreakdown[address]) return;
           // Convert from wei to tokens (divide by 10^18)
           const balanceWeiBI = BigInt(balanceWei || '0');
           const balanceTokens = balanceWeiBI / BigInt('1000000000000000000'); // 10^18
@@ -1986,8 +1914,10 @@ async function updateXENTotalBadge(includeWalletBalances = false) {
     }
   }
 
-  logXenBadge(`[XEN Badge - main_app.js] Calculated total: ${total.toString()} XEN from ${countedCount} ${isAllFilterActive ? 'tracked rows' : 'maturing rows'} (skipped ${skippedCount})`);
+  logXenBadge(`[XEN Badge - main_app.js] Calculated total: ${total.toString()} XEN from ${countedCount} ${outstandingOnly ? 'outstanding rows' : 'filtered rows'} (skipped ${skippedCount})`);
 
+  if (revision !== xenBadgeRevision || window.__wenxenInitialDataLoading) return;
+  document.getElementById('xenTotalLoading').hidden = true;
   badge.textContent = formatNumberForMobile(total);
   renderXenUsdEstimate(total);   // ← NEW: show "($226.45)" style USD next to the total
 
@@ -2263,7 +2193,7 @@ function chainIdToName(chainIdHexOrNum){
 }
 
 // --- XEN price (USD): Dexscreener primary, CoinGecko fallback ---
-let xenUsdPrice = null;
+var xenUsdPrice = null; // Also exposed to summary and tooltip modules.
 let xenPriceLast = { ok: false, price: null, ts: null, source: null };
 
 // Format very small prices with subscript notation (e.g., $0.0₁₀4410)
@@ -2298,6 +2228,10 @@ function formatTinyPrice(price) {
 }
 
 function updateXenPriceStatus(){
+  const stamp = document.getElementById('dashboardPriceTime');
+  if (stamp) stamp.textContent = !xenPriceLast.ts ? '' : xenPriceLast.ok
+    ? 'XEN price updated ' + new Date(xenPriceLast.ts).toLocaleTimeString()
+    : 'XEN price unavailable';
   const el = document.getElementById('xenPriceStatus');
   if (!el) return;
   if (!xenPriceLast?.ts) {
@@ -2372,7 +2306,11 @@ async function fetchFromCoinGecko(){
   return { price, source: 'CoinGecko' };
 }
 
+let priceRequest = 0;
 async function fetchXenUsdPrice(){
+  const request = ++priceRequest;
+  const chain = getCurrentChainKey();
+  const stale = () => request !== priceRequest || chain !== getCurrentChainKey();
   try {
     // Get the appropriate token address based on current chain
     const currentChain = window.chainManager?.getCurrentChain() || 'ETHEREUM';
@@ -2396,6 +2334,7 @@ async function fetchXenUsdPrice(){
     }
 
     const primary = await fetchFromDexscreener(tokenAddress);
+    if (stale()) return;
     xenUsdPrice  = primary.price;
     xenPriceLast = { ok: true, price: xenUsdPrice, ts: Date.now(), source: primary.source };
     logStartup(`[XEN Price] Successfully fetched ${currentChain} price: $${xenUsdPrice} from ${primary.source}`);
@@ -2404,6 +2343,7 @@ async function fetchXenUsdPrice(){
     try {
       localStorage.setItem('xenPrice', xenUsdPrice.toString());
       localStorage.setItem(currentChain + '_xenPrice', xenUsdPrice.toString());
+      localStorage.setItem(currentChain + '_xenPriceTime', String(xenPriceLast.ts));
       logStartup(`[XEN Price] Saved to localStorage: xenPrice=${xenUsdPrice}, ${currentChain}_xenPrice=${xenUsdPrice}`);
     } catch (e) {
       console.warn('[XEN Price] Failed to save to localStorage:', e);
@@ -2411,7 +2351,10 @@ async function fetchXenUsdPrice(){
   } catch (e1) {
     console.warn(`[XEN Price] Dexscreener failed: ${e1.message}, falling back to CoinGecko`);
     try {
+      if (stale()) return;
+      if (chain !== 'ETHEREUM') throw new Error('No fallback price for this network');
       const fb = await fetchFromCoinGecko();
+      if (stale()) return;
       xenUsdPrice  = fb.price;
       xenPriceLast = { ok: true, price: xenUsdPrice, ts: Date.now(), source: fb.source };
       logStartup(`[XEN Price] Successfully fetched price from CoinGecko: $${xenUsdPrice}`);
@@ -2421,12 +2364,14 @@ async function fetchXenUsdPrice(){
         const currentChain = window.chainManager?.getCurrentChain() || 'ETHEREUM';
         localStorage.setItem('xenPrice', xenUsdPrice.toString());
         localStorage.setItem(currentChain + '_xenPrice', xenUsdPrice.toString());
+        localStorage.setItem(currentChain + '_xenPriceTime', String(xenPriceLast.ts));
         logStartup(`[XEN Price] Saved to localStorage: xenPrice=${xenUsdPrice}, ${currentChain}_xenPrice=${xenUsdPrice}`);
       } catch (e) {
         console.warn('[XEN Price] Failed to save to localStorage:', e);
       }
     } catch (e2) {
-      console.error(`[XEN Price] Both Dexscreener and CoinGecko failed. Dexscreener: ${e1.message}, CoinGecko: ${e2.message}`);
+      if (stale()) return;
+      console.warn(`[XEN Price] Both Dexscreener and CoinGecko failed. Dexscreener: ${e1.message}, CoinGecko: ${e2.message}`);
       xenUsdPrice  = null;
       xenPriceLast = { ok: false, price: null, ts: Date.now(), source: 'Dexscreener/CoinGecko' };
     }
@@ -3012,7 +2957,7 @@ async function handleBulkAction(mode){
           const tx = await executeWithAutoRescan(
             tor.methods.bulkClaimMintReward(tokenId, connectedAccount).send({ from: connectedAccount }),
             'XENFT bulk claim',
-            tokenId
+            tokenId, 'xenft'
           );
           markLocalClaimSubmittedForRows(r, {
             ids: [tokenId],
@@ -3171,7 +3116,7 @@ async function handleBulkAction(mode){
               : c.methods.f(chunk, dataHex, saltHex);
             const tx = await executeWithAutoRescan(
               m.send({ from: connectedAccount }),
-              `CoinTool ${label} (${chunk.length} VMUs)`
+              `CoinTool ${label} (${chunk.length} VMUs)`, null, 'cointool'
             );
             if (mode !== 'mint') {
               markLocalClaimSubmittedForRows(rowsForSalt, {
@@ -3400,6 +3345,28 @@ function getAllMints(db) {
           const chunk = list.slice(i, i + maxPerBatch);
           const first = chunk[0];
           const last = chunk[chunk.length - 1];
+          let minRank = null;
+          let maxRank = null;
+          const rankRuns = [];
+          let rewardFactorTotal = 0;
+          let rewardFactorCount = 0;
+          for (const p of chunk) {
+            let rank = 0n;
+            try { rank = BigInt(p.Rank || '0'); } catch (_) {}
+            if (rank > 0n) {
+              if (minRank === null || rank < minRank) minRank = rank;
+              if (maxRank === null || rank > maxRank) maxRank = rank;
+            }
+            const rewardFactor = _rowRewardFactor(p);
+            xenRewards.appendRank(rankRuns, Number(rank), rewardFactor);
+            if (Number.isFinite(rewardFactor) && rewardFactor > 0) {
+              rewardFactorTotal += rewardFactor;
+              rewardFactorCount += 1;
+            }
+          }
+          const rankRange = minRank !== null
+            ? `${minRank.toString()}-${maxRank.toString()}`
+            : 'N/A';
           const matFmt = (window.luxon && Number(last.Maturity_TS) > 0)
             ? luxon.DateTime.fromSeconds(Number(last.Maturity_TS)).toFormat('yyyy LLL dd, hh:mm a')
             : '';
@@ -3446,11 +3413,14 @@ function getAllMints(db) {
             Indices: chunk.map(p => Number(p.Index)),
             ProxyIds: chunk.map(p => p.id),
             Mint_id_Start: first.Index,
+            Mint_Timestamp: Number(first.Mint_TS) || 0,
             Maturity_Timestamp: Number(last.Maturity_TS) || 0,
             Maturity_Date_Fmt: matFmt,
             maturityDateOnly: matKey,
             MaturityByDay: maturityByDay,
-            Rank_Range: 'N/A',
+            Rank_Range: rankRange,
+            RankRuns: rankRuns,
+            RewardFactor: rewardFactorCount > 0 ? rewardFactorTotal / rewardFactorCount : 0,
             Actions: actions,
             FailedIds: [],
             FailedIds_Lost: [],
@@ -3557,6 +3527,7 @@ function getLocalDateString(date) {
 let vmuChart = null;
 let _vmuChartReady = false;
 let _vmuChartMetric = 'vmus';
+let _vmuChartPeriod = 'daily';
 let _vmuChartInitPending = false; // if true, (re)init when Dashboard becomes visible
 let _echartsLoadPromise = null;
 
@@ -3578,7 +3549,7 @@ function ensureEchartsLoaded() {
     }
 
     const script = document.createElement('script');
-    script.src = 'https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js';
+    script.src = 'https://cdn.jsdelivr.net/npm/echarts@5.6.0/dist/echarts.min.js';
     script.async = true;
     script.dataset.wenxenEcharts = 'true';
     script.onload = () => resolve(window.echarts);
@@ -3587,17 +3558,6 @@ function ensureEchartsLoaded() {
   });
 
   return _echartsLoadPromise;
-}
-
-function _fmtAxisDateLabel(key){
-  // Input key is 'YYYY-MM-DD'; output 'YYYY-Mon-DD'
-  try {
-    const m = String(key || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
-    if (!m) return String(key || '');
-    const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-    const monIdx = Math.max(0, Math.min(11, parseInt(m[2], 10) - 1));
-    return `${m[1]}-${months[monIdx]}-${m[3]}`;
-  } catch { return String(key || ''); }
 }
 
 function _collectActiveRows() {
@@ -3636,42 +3596,6 @@ function _collectActiveRows() {
   }
 }
 
-function _groupVMUsByDate(rows) {
-  const map = {};
-  for (const r of rows) {
-    const vmu = Number(r?.VMUs || 0);
-    if (!Number.isFinite(vmu) || vmu <= 0) continue;
-    let dateStr = r?.maturityDateOnly;
-    if (!dateStr) {
-      const t = Number(r?.Maturity_Timestamp || 0);
-      if (Number.isFinite(t) && t > 0) {
-        dateStr = getLocalDateString(new Date(t * 1000));
-      } else {
-        // fallback: skip rows without a maturity date
-        continue;
-      }
-    }
-    map[dateStr] = (map[dateStr] || 0) + vmu;
-  }
-  const dates = Object.keys(map).sort();
-  if (dates.length === 0 && typeof window.rowToLocalKey === 'function') {
-    // Fallback: use global helper to compute date key from various row shapes
-    const map2 = {};
-    for (const r of rows) {
-      const key = window.rowToLocalKey(r);
-      if (!key) continue;
-      const vmu = Number(r?.VMUs || 0);
-      if (!Number.isFinite(vmu) || vmu <= 0) continue;
-      map2[key] = (map2[key] || 0) + vmu;
-    }
-    const dates2 = Object.keys(map2).sort();
-    console.debug('[VMU-CHART] fallback rowToLocalKey days=', dates2.length, 'sample=', dates2.slice(0,3).map(d=>({d, v: map2[d]})));
-    return { dates: dates2, values: dates2.map(d => map2[d]) };
-  }
-  console.debug('[VMU-CHART] _groupVMUsByDate days=', dates.length, 'sample=', dates.slice(0,3).map(d=>({d, v: map[d]})));
-  return { dates, values: dates.map(d => map[d]) };
-}
-
 // Format XEN numbers with K, M, B, T suffixes
 function formatXenShort(num) {
   if (!Number.isFinite(num) || num === 0) return '0';
@@ -3698,99 +3622,105 @@ window.wenFormatters = {
 window.wenxen = window.wenxen || {};
 window.wenxen.formatters = window.wenFormatters;
 
-// Get aggregated data with both VMUs and XEN for tooltip
-function _getTooltipDataByDateAndType(rows, dateKey) {
-  const types = (window.innerWidth <= 768) ? ['CT', 'XNFT', 'S.XNFT', 'Stk'] : ['Cointool', 'XENFT', 'Stake XENFT', 'Stake'];
-  const typeData = {};
-  
-  // Initialize type data
-  types.forEach(type => {
-    typeData[type] = { vmus: 0, xen: 0 };
-  });
-  
-  for (const r of rows) {
-    // Match the date logic from the chart functions
-    let rowDateKey = r?.maturityDateOnly;
-    if (!rowDateKey) {
-      const t = Number(r?.Maturity_Timestamp || 0);
-      if (Number.isFinite(t) && t > 0) {
-        rowDateKey = getLocalDateString(new Date(t * 1000));
-      } else if (typeof window.rowToLocalKey === 'function') {
-        rowDateKey = window.rowToLocalKey(r);
-      } else {
-        continue;
-      }
-    }
-    
-    if (rowDateKey !== dateKey) continue;
-    
-    // Get VMUs and XEN
-    const vmu = Number(r?.VMUs || 0);
-    const xen = Number(estimateXENForRow(r)) || 0;
-    
-    if (!Number.isFinite(vmu) || vmu <= 0) continue;
-    
-    let sourceType = String(r?.SourceType || 'Cointool');
-    // Map to mobile abbreviations
-    if (window.innerWidth <= 768) {
-      if (sourceType === 'Cointool') sourceType = 'CT';
-      else if (sourceType === 'XENFT') sourceType = 'XNFT';
-      else if (sourceType === 'Stake XENFT') sourceType = 'S.XNFT';
-      else if (sourceType === 'Stake') sourceType = 'Stk';
-    }
-    
-    if (typeData[sourceType]) {
-      typeData[sourceType].vmus += vmu;
-      typeData[sourceType].xen += xen;
-    }
-  }
-  
-  return typeData;
+// ISO keys are local calendar dates. Do date arithmetic at UTC midnight
+// to keep week boundaries independent of daylight saving changes.
+function chartPeriodKey(day, period) {
+  if (period === 'yearly') return day.slice(0, 4) + '-01-01';
+  if (period === 'monthly') return day.slice(0, 7) + '-01';
+  if (period !== 'weekly') return day;
+  const start = new Date(day + 'T00:00:00Z');
+  if (!Number.isFinite(start.getTime())) return '';
+  start.setUTCDate(start.getUTCDate() - (start.getUTCDay() + 6) % 7);
+  return start.toISOString().slice(0, 10);
 }
 
-function _groupVMUsByDateAndType(rows) {
-  const typeMap = {};
-  const types = (window.innerWidth <= 768) ? ['CT', 'XNFT', 'S.XNFT', 'Stk'] : ['Cointool', 'XENFT', 'Stake XENFT', 'Stake'];
-  
-  for (const r of rows) {
-    const vmu = Number(r?.VMUs || 0);
-    if (!Number.isFinite(vmu) || vmu <= 0) continue;
-    
-    let dateStr = r?.maturityDateOnly;
-    if (!dateStr) {
-      const t = Number(r?.Maturity_Timestamp || 0);
-      if (Number.isFinite(t) && t > 0) {
-        dateStr = getLocalDateString(new Date(t * 1000));
-      } else {
-        continue;
-      }
+const chartMonths = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+
+function chartPeriodLabel(key, period, full = false) {
+  const [year, month, day] = key.split('-');
+  if (period === 'yearly') return year;
+  const name = chartMonths[Number(month) - 1];
+  if (period === 'monthly') return name + ' ' + year;
+  const date = name + ' ' + Number(day);
+  if (!full) return date + ', ' + year;
+  const start = new Date(key + 'T00:00:00Z');
+  if (period === 'daily') return ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][start.getUTCDay()] + ', ' + date + ', ' + year;
+  start.setUTCDate(start.getUTCDate() + 6);
+  const endYear = String(start.getUTCFullYear());
+  return date + (endYear === year ? '' : ', ' + year) + ' – ' +
+    chartMonths[start.getUTCMonth()] + ' ' + start.getUTCDate() + ', ' + endYear;
+}
+
+function groupChartRows(rows, period, metric, price) {
+  const types = ['Cointool', 'XENFT', 'Stake XENFT', 'Stake'];
+  const names = window.innerWidth <= 768 ? ['CT', 'XNFT', 'S.XNFT', 'Stk'] : types;
+  const periods = new Map();
+  const dayKeys = new Map();
+  for (const row of rows) {
+    const index = types.indexOf(row.SourceType || 'Cointool');
+    if (index < 0) continue;
+    const day = row.maturityDateOnly || window.rowToLocalKey?.(row);
+    if (!dayKeys.has(day)) {
+      const valid = /^\d{4}-\d{2}-\d{2}$/.test(day);
+      dayKeys.set(day, valid ? chartPeriodKey(day, period) : '');
     }
-    
-    let sourceType = String(r?.SourceType || 'Cointool');
-    // Map to mobile abbreviations
-    if (window.innerWidth <= 768) {
-      if (sourceType === 'Cointool') sourceType = 'CT';
-      else if (sourceType === 'XENFT') sourceType = 'XNFT';
-      else if (sourceType === 'Stake XENFT') sourceType = 'S.XNFT';
-      else if (sourceType === 'Stake') sourceType = 'Stk';
-    }
-    
-    if (!typeMap[dateStr]) {
-      typeMap[dateStr] = {};
-      types.forEach(type => typeMap[dateStr][type] = 0);
-    }
-    
-    typeMap[dateStr][sourceType] = (typeMap[dateStr][sourceType] || 0) + vmu;
+    const key = dayKeys.get(day);
+    if (!key) continue;
+    const vmus = Number(row.VMUs);
+    const xen = metric === 'vmus' ? 0 : Number(estimateXENForRow(row));
+    if (metric !== 'vmus' ? !(xen > 0 && Number.isFinite(xen)) : !(vmus > 0 && Number.isFinite(vmus))) continue;
+    if (!periods.has(key)) periods.set(key, new Map());
+    const totals = periods.get(key);
+    const name = names[index];
+    if (!totals.has(name)) totals.set(name, { vmus: 0, xen: 0, rows: [] });
+    const item = totals.get(name);
+    if (Number.isFinite(vmus) && vmus > 0) item.vmus += vmus;
+    item.xen += xen;
+    // In VMU mode only estimate rewards for hovered periods.
+    if (metric === 'vmus') item.rows.push(row);
   }
-  
-  const dates = Object.keys(typeMap).sort();
-  const seriesData = types.map(type => ({
-    name: type,
-    data: dates.map(d => typeMap[d] ? (typeMap[d][type] || 0) : 0)
+  const dates = [...periods.keys()].sort();
+  const seriesData = names.map(name => ({
+    name,
+    data: dates.map(key => {
+      const item = periods.get(key).get(name);
+      if (!item) return 0;
+      return metric === 'vmus' ? item.vmus : metric === 'xen' ? item.xen : item.xen * price;
+    })
   }));
-  
-  console.debug('[VMU-CHART] _groupVMUsByDateAndType days=', dates.length, 'types=', types.length);
-  return { dates, seriesData };
+  return { dates, seriesData, periods };
+}
+
+function chartTooltip(params, periods, period, price, metric) {
+  const key = params[0]?.axisValue;
+  const totals = periods.get(key);
+  if (!totals) return '';
+  const sum = params.reduce((n, p) => n + Number(p.value || 0), 0);
+  const shareLabel = metric === 'vmus' ? 'VMU' : metric === 'xen' ? 'XEN' : 'USD';
+  const line = (label, vmus, xen, value) => {
+    const pct = sum ? 100 * value / sum : 0;
+    const share = pct > 0 && pct < 0.01 ? '&lt;0.01%' : Number(pct.toFixed(2)) + '%';
+    return '<tr><td>' + label + '</td><td>' + vmus.toLocaleString() +
+      '</td><td>' + formatXenShort(xen) + '</td><td>' + (price ? formatUSD(xen * price) : '—') +
+      '</td><td>' + share + '</td></tr>';
+  };
+  let html = '<strong>' + chartPeriodLabel(key, period, true) + '</strong>' +
+    '<table class="maturity-tooltip"><thead><tr><th>Type</th><th>VMUs</th><th>XEN</th><th>USD</th><th>' + shareLabel + ' %</th></tr></thead><tbody>';
+  let vmus = 0;
+  let xen = 0;
+  for (const param of params) {
+    const item = totals.get(param.seriesName);
+    if (!item) continue;
+    for (const row of item.rows) {
+      const amount = Number(estimateXENForRow(row));
+      if (Number.isFinite(amount) && amount > 0) item.xen += amount;
+    }
+    item.rows.length = 0;
+    vmus += item.vmus;
+    xen += item.xen;
+    html += line(param.marker + param.seriesName, item.vmus, item.xen, param.value);
+  }
+  return html + '</tbody><tfoot>' + line('Total', vmus, xen, sum) + '</tfoot></table>';
 }
 
 function handleVmuChartToggleClick() {
@@ -3811,30 +3741,30 @@ function initVmuChartSection() {
   // Toggle behavior
   btn.onclick = handleVmuChartToggleClick;
 
-  // Metric toggle wiring
-  const vmusBtn = document.getElementById('vmuChartModeVMUs');
-  const usdBtn  = document.getElementById('vmuChartModeUSD');
-  if (vmusBtn && usdBtn) {
-    const applyUi = () => {
-      vmusBtn.classList.toggle('active', _vmuChartMetric === 'vmus');
-      usdBtn.classList.toggle('active', _vmuChartMetric === 'usd');
-      vmusBtn.setAttribute('aria-selected', String(_vmuChartMetric === 'vmus'));
-      usdBtn.setAttribute('aria-selected', String(_vmuChartMetric === 'usd'));
-    };
-    const setMetric = (m) => {
-      if (m !== 'vmus' && m !== 'usd') m = 'vmus';
-      _vmuChartMetric = m;
-      try { localStorage.setItem('vmuChartMetric', m); } catch {}
-      applyUi();
-      updateVmuChart();
-    };
-    vmusBtn.addEventListener('click', () => setMetric('vmus'));
-    usdBtn.addEventListener('click', () => setMetric('usd'));
-    // initial from storage
-    try { _vmuChartMetric = (localStorage.getItem('vmuChartMetric') || 'vmus'); } catch {}
-    if (_vmuChartMetric !== 'vmus' && _vmuChartMetric !== 'usd') _vmuChartMetric = 'vmus';
-    applyUi();
+  function bindChartChoice(attribute, storageKey, initial, apply) {
+    const buttons = [...wrap.querySelectorAll('button[data-' + attribute + ']')];
+    function select(value, save) {
+      if (!buttons.some(button => button.dataset[attribute] === value)) value = initial;
+      for (const button of buttons) {
+        const active = button.dataset[attribute] === value;
+        button.classList.toggle('active', active);
+        button.setAttribute('aria-pressed', String(active));
+      }
+      apply(value);
+      if (save) {
+        try { localStorage.setItem(storageKey, value); } catch {}
+        updateVmuChart();
+      }
+    }
+    let saved;
+    try { saved = localStorage.getItem(storageKey); } catch {}
+    select(saved, false);
+    for (const button of buttons) {
+      button.addEventListener('click', () => select(button.dataset[attribute], true));
+    }
   }
+  bindChartChoice('mode', 'vmuChartMetric', 'vmus', value => { _vmuChartMetric = value; });
+  bindChartChoice('period', 'vmuChartPeriod', 'daily', value => { _vmuChartPeriod = value; });
 
   // Defer ECharts init until expanded
   window.addEventListener('resize', () => { try { if (vmuChart) vmuChart.resize(); } catch {} });
@@ -3876,23 +3806,12 @@ function updateVmuChart() {
     }, 100);
     return; 
   }
-  const rows = _collectActiveRows();
-  let dates, seriesData;
-  if (_vmuChartMetric === 'usd') {
-    const out = _groupXenUsdByDateAndType(rows);
-    dates = out.dates; seriesData = out.seriesData;
-  } else {
-    const out = _groupVMUsByDateAndType(rows);
-    dates = out.dates; seriesData = out.seriesData;
-  }
-  console.debug('[VMU-CHART] metric=', _vmuChartMetric, 'points=', dates.length, 'series=', seriesData.length);
-  if ((dates.length === 0) && rows && rows.length) {
-    try {
-      console.debug('[VMU-CHART] rows present but no dates. Sample row keys:', Object.keys(rows[0] || {}));
-      console.debug('[VMU-CHART] sample rows[0..2]:', rows.slice(0,3));
-    } catch {}
-  }
-    const empty = !dates || dates.length === 0;
+  const period = _vmuChartPeriod;
+  const metric = _vmuChartMetric;
+  const price = Number.isFinite(xenUsdPrice) && xenUsdPrice > 0 ? xenUsdPrice : null;
+  const rows = _vmuChartMetric === 'usd' && !price ? [] : _collectActiveRows();
+  const { dates, seriesData, periods } = groupChartRows(rows, period, _vmuChartMetric, price);
+  const empty = dates.length === 0;
   // Preserve current series type (line/bar) across updates (works with both custom and magicType toggles)
   let currentSeriesType = 'bar';
   try {
@@ -3937,107 +3856,40 @@ function updateVmuChart() {
     name: typeData.name,
     type: currentSeriesType,
     stack: 'total',
+    barMaxWidth: 80,
     data: typeData.data,
     itemStyle: { color: typeColors[typeData.name] || '#6b7280' }
   }));
   
+  const compact = w <= 768;
+  const missingPrice = _vmuChartMetric === 'usd' && !price;
+  const label = period[0].toUpperCase() + period.slice(1);
   const opts = {
-    title: { text: (_vmuChartMetric === 'usd' ? 'Value by Type' : 'VMUs by Type'), subtext: empty ? 'No data for current view' : '', top: -5 },
-    xAxis: { data: dates, axisLabel: { formatter: function(value){ return _fmtAxisDateLabel(value); } } },
-    series: series,
-    yAxis: { type: 'value', name: (_vmuChartMetric === 'usd' ? 'USD' : 'VMUs'), nameGap: 12 },
-    legend: {
-      data: (window.innerWidth <= 768) ? ['CT', 'XNFT', 'S.XNFT', 'Stk'] : ['Cointool', 'XENFT', 'Stake XENFT', 'Stake'],
-      top: 10,
-      textStyle: {
-        fontSize: (window.innerWidth <= 768) ? 12 : 14
-      }
+    title: {
+      text: label + ({ usd: ' USD', xen: ' XEN', vmus: ' VMUs' })[metric] + ' by type',
+      left: compact ? 4 : 'center', top: 3,
+      subtext: ''
     },
+    graphic: [{
+      type: 'text', left: 'center', top: 'middle', silent: true,
+      style: { text: missingPrice ? 'XEN price unavailable' : empty ? 'No data for current view' : '',
+        fill: isDark ? '#cbd5e1' : '#475569' }
+    }],
+    grid: { left: 10, right: 20, top: 56, bottom: 44, containLabel: true },
+    xAxis: { data: dates, axisLabel: { hideOverlap: true, formatter: value => chartPeriodLabel(value, period) } },
+    series,
+    yAxis: { type: 'value', name: '', axisLabel: { formatter: value => metric === 'xen' ? formatXenShort(value) : (metric === 'usd' ? '$' : '') + value.toLocaleString() } },
+    legend: { data: seriesData.map(item => item.name), top: 23,
+      itemWidth: compact ? 14 : 24, itemHeight: 10, textStyle: { fontSize: compact ? 11 : 13 } },
     tooltip: {
-      trigger: 'axis',
-      formatter: function(params){
-        try {
-          var dateKey = (params && params[0] && (params[0].axisValue || params[0].name)) || '';
-          var d = new Date(dateKey + 'T00:00:00');
-          var months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-          var weekdays = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
-          var fmtDate = isNaN(d.getTime())
-            ? dateKey
-            : (weekdays[d.getDay()] + ', ' + months[d.getMonth()] + ' ' + d.getDate() + ', ' + d.getFullYear());
-          
-          var result = '<strong>Date: ' + fmtDate + '</strong><br/>';
-          
-          // Get detailed data for this date
-          var activeRows = _collectActiveRows();
-          var typeData = _getTooltipDataByDateAndType(activeRows, dateKey);
-          
-          var totalUsd = 0;
-          var totalVmus = 0;
-          var totalXen = 0;
-          
-          // Start table
-          result += '<table style="border-collapse: collapse; width: 100%; margin-top: 8px;">';
-          
-          // Show breakdown by type with VMUs and XEN
-          for (var i = 0; i < params.length; i++) {
-            var param = params[i];
-            if (param.value > 0) {
-              var seriesTypeData = typeData[param.seriesName];
-              var vmus = seriesTypeData ? seriesTypeData.vmus : 0;
-              var xen = seriesTypeData ? seriesTypeData.xen : 0;
-              var xenShort = formatXenShort(xen);
-              
-              totalUsd += param.value;
-              totalVmus += vmus;
-              totalXen += xen;
-              
-              result += '<tr>';
-              result += '<td style="padding: 2px 8px 2px 0; vertical-align: top;">' + param.marker + '<strong>' + param.seriesName + ':</strong></td>';
-              
-              if (_vmuChartMetric === 'usd') {
-                // $value mode: $3,778.92, Xen: x, VMUs: y
-                result += '<td style="padding: 2px 8px 2px 0; text-align: right;">' + formatUSD(param.value) + '</td>';
-                result += '<td style="padding: 2px 8px 2px 0; text-align: right;">Xen: ' + xenShort + '</td>';
-                result += '<td style="padding: 2px 0 2px 0; text-align: right;">VMUs: ' + Number(vmus).toLocaleString() + '</td>';
-              } else {
-                // VMU mode: VMUs: y, Xen: x, $3,778.92
-                var usdValue = (typeof xenUsdPrice === 'number' && xenUsdPrice > 0) ? xen * xenUsdPrice : 0;
-                result += '<td style="padding: 2px 8px 2px 0; text-align: right;">VMUs: ' + Number(vmus).toLocaleString() + '</td>';
-                result += '<td style="padding: 2px 8px 2px 0; text-align: right;">Xen: ' + xenShort + '</td>';
-                result += '<td style="padding: 2px 0 2px 0; text-align: right;">' + formatUSD(usdValue) + '</td>';
-              }
-              result += '</tr>';
-            }
-          }
-          
-          // Total row with separator
-          result += '<tr><td colspan="4" style="border-top: 1px solid rgba(255,255,255,0.2); padding: 4px 0 2px 0;"></td></tr>';
-          result += '<tr>';
-          result += '<td style="padding: 2px 8px 2px 0; vertical-align: top;"><strong>Total:</strong></td>';
-          
-          var totalXenShort = formatXenShort(totalXen);
-          if (_vmuChartMetric === 'usd') {
-            // $value mode: Total: $6,690.57, Xen: x, VMUs: y
-            result += '<td style="padding: 2px 8px 2px 0; text-align: right;"><strong>' + formatUSD(totalUsd) + '</strong></td>';
-            result += '<td style="padding: 2px 8px 2px 0; text-align: right;"><strong>Xen: ' + totalXenShort + '</strong></td>';
-            result += '<td style="padding: 2px 0 2px 0; text-align: right;"><strong>VMUs: ' + Number(totalVmus).toLocaleString() + '</strong></td>';
-          } else {
-            // VMU mode: Total: VMUs: y, Xen: x, $6,690.57
-            var totalUsdFromXen = (typeof xenUsdPrice === 'number' && xenUsdPrice > 0) ? totalXen * xenUsdPrice : 0;
-            result += '<td style="padding: 2px 8px 2px 0; text-align: right;"><strong>VMUs: ' + Number(totalVmus).toLocaleString() + '</strong></td>';
-            result += '<td style="padding: 2px 8px 2px 0; text-align: right;"><strong>Xen: ' + totalXenShort + '</strong></td>';
-            result += '<td style="padding: 2px 0 2px 0; text-align: right;"><strong>' + formatUSD(totalUsdFromXen) + '</strong></td>';
-          }
-          result += '</tr>';
-          result += '</table>';
-          
-          return result;
-        } catch (e) {
-          return 'Date: ' + (params && params[0] && params[0].axisValue) + '<br/>Error loading details';
-        }
-      }
+      trigger: 'axis', confine: true,
+      formatter: params => chartTooltip(params, periods, period, price, metric)
     }
   };
+  if (node.dataset.period !== period) {
+    node.dataset.period = period;
+    opts.dataZoom = [{ start: 0, end: 100 }, { start: 0, end: 100 }];
+  }
 
   // Apply light/dark theming to chart, including metric-sensitive colors
   try {
@@ -4094,42 +3946,6 @@ function updateVmuChart() {
       };
     }
 
-    // Series colors by theme and metric
-    const metric = (_vmuChartMetric === 'usd') ? 'usd' : 'vmus';
-    if (isDark) {
-      const series = { type: currentSeriesType, data: values };
-      if (currentSeriesType === 'bar') {
-        // VMUs keep existing; USD uses distinct, theme-appropriate color
-        const barColor = metric === 'vmus' ? '#e8cd0f' : '#86efac';
-        series.itemStyle = { color: barColor };
-      } else {
-        const lineColor = metric === 'vmus' ? '#e8cd0f' : '#86efac';
-        series.itemStyle = { color: lineColor };
-        series.lineStyle = { color: lineColor, width: 2 };
-        series.symbol = 'none';
-        series.smooth = true;
-      }
-      opts.series = [series];
-    } else {
-      // Light theme
-      const barColorLightVMU = '#2685f6';   // keep current
-      const barColorLightUSD = '#34d399';   // emerald for $ value
-      const lineColorLightUSD = '#059669';  // darker emerald for line
-
-      try {
-        opts.series = Array.isArray(opts.series) ? opts.series : [{ type: currentSeriesType, data: values }];
-        if (currentSeriesType === 'bar') {
-          const col = (metric === 'vmus') ? barColorLightVMU : barColorLightUSD;
-          opts.series[0].itemStyle = Object.assign({}, opts.series[0].itemStyle || {}, { color: col });
-        } else if (metric === 'usd') {
-          // Only set explicit line color for USD; leave VMUs at existing default to "keep current color"
-          opts.series[0].itemStyle = Object.assign({}, opts.series[0].itemStyle || {}, { color: lineColorLightUSD });
-          opts.series[0].lineStyle = Object.assign({}, opts.series[0].lineStyle || {}, { color: lineColorLightUSD, width: 2 });
-          opts.series[0].symbol = 'none';
-          opts.series[0].smooth = true;
-        }
-      } catch {}
-    }
   } catch {}
 
   try {
@@ -4288,10 +4104,10 @@ function setVmuChartExpandedState(open) {
       },
       dataZoom: [
         { type: 'inside', throttle: 50 },
-        { type: 'slider' }
+        { type: 'slider', height: 22, bottom: 6 }
       ],
       grid: { left: 55, right: 20, top: 40, bottom: 60 },
-      xAxis: { type: 'category', data: [], axisLabel: { formatter: function(value){ return _fmtAxisDateLabel(value); } } },
+      xAxis: { type: 'category', data: [] },
       yAxis: { type: 'value', name: 'VMUs', nameGap: 12 },
       series: [{ type: 'bar', data: [] }]
     };
@@ -4304,71 +4120,8 @@ requestAnimationFrame(() => {
   });
 }
 window.setVmuChartExpandedState = setVmuChartExpandedState;
-try {
-  const vmuToggle = document.getElementById('vmuChartToggle');
-  if (vmuToggle) vmuToggle.onclick = handleVmuChartToggleClick;
-} catch {}
-
-function _groupXenUsdByDate(rows) {
-  const price = (typeof xenUsdPrice === 'number' && xenUsdPrice > 0) ? xenUsdPrice : null;
-  const map = {};
-  for (const r of rows) {
-    const key = (typeof window.rowToLocalKey === 'function') ? window.rowToLocalKey(r) : (function(){
-      const t = Number(r?.Maturity_Timestamp || 0);
-      return Number.isFinite(t) && t > 0 ? getLocalDateString(new Date(t * 1000)) : (r?.maturityDateOnly || '');
-    })();
-    if (!key) continue;
-    const tokens = Number(estimateXENForRow(r)) || 0;
-    if (!Number.isFinite(tokens) || tokens <= 0) continue;
-    map[key] = (map[key] || 0) + (price ? tokens * price : tokens);
-  }
-  const dates = Object.keys(map).sort();
-  console.debug('[VMU-CHART] _groupXenUsdByDate days=', dates.length, 'price=', price, 'sample=', dates.slice(0,3).map(d=>({d, v: map[d]})));
-  return { dates, values: dates.map(d => map[d]) };
-}
-
-function _groupXenUsdByDateAndType(rows) {
-  const price = (typeof xenUsdPrice === 'number' && xenUsdPrice > 0) ? xenUsdPrice : null;
-  const typeMap = {};
-  const types = (window.innerWidth <= 768) ? ['CT', 'XNFT', 'S.XNFT', 'Stk'] : ['Cointool', 'XENFT', 'Stake XENFT', 'Stake'];
-  
-  for (const r of rows) {
-    const key = (typeof window.rowToLocalKey === 'function') ? window.rowToLocalKey(r) : (function(){
-      const t = Number(r?.Maturity_Timestamp || 0);
-      return Number.isFinite(t) && t > 0 ? getLocalDateString(new Date(t * 1000)) : (r?.maturityDateOnly || '');
-    })();
-    if (!key) continue;
-    
-    const tokens = Number(estimateXENForRow(r)) || 0;
-    if (!Number.isFinite(tokens) || tokens <= 0) continue;
-    
-    let sourceType = String(r?.SourceType || 'Cointool');
-    // Map to mobile abbreviations
-    if (window.innerWidth <= 768) {
-      if (sourceType === 'Cointool') sourceType = 'CT';
-      else if (sourceType === 'XENFT') sourceType = 'XNFT';
-      else if (sourceType === 'Stake XENFT') sourceType = 'S.XNFT';
-      else if (sourceType === 'Stake') sourceType = 'Stk';
-    }
-    const usdValue = price ? tokens * price : tokens;
-    
-    if (!typeMap[key]) {
-      typeMap[key] = {};
-      types.forEach(type => typeMap[key][type] = 0);
-    }
-    
-    typeMap[key][sourceType] = (typeMap[key][sourceType] || 0) + usdValue;
-  }
-  
-  const dates = Object.keys(typeMap).sort();
-  const seriesData = types.map(type => ({
-    name: type,
-    data: dates.map(d => typeMap[d] ? (typeMap[d][type] || 0) : 0)
-  }));
-  
-  console.debug('[VMU-CHART] _groupXenUsdByDateAndType days=', dates.length, 'price=', price, 'types=', types.length);
-  return { dates, seriesData };
-}
+// Chart controls are available even before the first portfolio table is built.
+initVmuChartSection();
 
 /* NEW: single source of truth for chunk size */
 function getChunkSize(){
@@ -4396,29 +4149,134 @@ function shortAddr(addr){
   return `${a.slice(0,6)}…${a.slice(-4)}`;
 }
 
+function scanRpcHost(endpoint) {
+  if (!endpoint) return '';
+  try {
+    return new URL(endpoint).host;
+  } catch {
+    return '';
+  }
+}
+
 window.progressUI = {
   shortAddr,
   setType(label){
     const el = document.getElementById('scanTypeText');
     if (el) el.textContent = label ? `Scanning: ${label}` : '';
+    const address = document.getElementById('addressProgressText');
+    if (address) address.textContent = '';
+    this.prepare();
   },
   setAddress(i, total, addr, suffix){
+    if (window.__wenxenScanCancelRequested) return;
     const el = document.getElementById('addressProgressText');
     if (!el) return;
     const sfx = suffix ? ` — ${suffix}` : '';
-    el.textContent = `Scanning address ${i}/${total}: ${shortAddr(addr)}${sfx}`;
+    el.textContent = `Address ${i} of ${total} · ${shortAddr(addr)}${sfx}`;
+    this.prepare();
   },
-  setStage(label, done, total, extra){
+  prepare() {
+    this.activeRpcs = new Map();
+    this.setSource();
+    this.setStage('preparing', 'Preparing scan');
+  },
+  resetStageClock(running) {
+    clearInterval(this.stageClock);
+    const elapsed = document.getElementById('scanProgressElapsed');
+    if (!elapsed) return;
+    elapsed.textContent = '';
+    if (!running) return;
+    const started = performance.now();
+    this.stageClock = setInterval(() => {
+      if (window.__wenxenScanCancelRequested) {
+        this.resetStageClock(false);
+        return;
+      }
+      const seconds = Math.floor((performance.now() - started) / 1000);
+      if (seconds >= 2) elapsed.textContent = `${seconds}s elapsed`;
+    }, 1000);
+  },
+  setStage(phase, label, done, total, detail = ''){
+    if (window.__wenxenScanCancelRequested && phase !== 'paused') return;
+    const panel = document.getElementById('progressContainer');
     const bar = document.getElementById('tokenProgressBar');
-    const txt = document.getElementById('tokenProgressText');
-    if (bar && Number.isFinite(total) && total > 0) {
-      bar.max = total; bar.value = Math.min(done, total);
+    if (!panel || !bar) return;
+
+    const title = document.getElementById('tokenProgressText');
+    const count = document.getElementById('scanProgressCount');
+    const percent = document.getElementById('scanProgressPercent');
+    const description = document.getElementById('scanProgressDetail');
+    if (panel.dataset.phase !== phase || title.textContent !== label) {
+      this.setEta(0);
+      this.resetStageClock(panel.classList.contains('visible') && phase !== 'complete' && phase !== 'paused');
     }
-    const pct = (Number.isFinite(done) && Number.isFinite(total) && total>0)
-      ? ` (${Math.floor((done/total)*100)}%)` : '';
-    if (txt) txt.textContent = `${label} ${Number.isFinite(done)?done:''}${Number.isFinite(total)?`/${total}`:''}${pct}${extra?` — ${extra}`:''}`.trim();
+    panel.dataset.phase = phase;
+    if (title.textContent !== label) title.textContent = label;
+
+    const hasCount = Number.isFinite(done) && Number.isFinite(total) && total > 0;
+    if (hasCount) {
+      const completed = Math.max(0, Math.min(done, total));
+      bar.max = total;
+      bar.value = completed;
+      count.textContent = `${completed.toLocaleString()} / ${total.toLocaleString()}`;
+      percent.textContent = `${Math.floor(completed / total * 100)}%`;
+    } else {
+      bar.removeAttribute('value');
+      count.textContent = '';
+      percent.textContent = '';
+    }
+    bar.hidden = phase === 'complete' || phase === 'paused';
+    description.textContent = detail;
+  },
+  setSource(label = '', value = '') {
+    if (window.__wenxenScanCancelRequested && value) return;
+    const status = document.getElementById('rpcStatus');
+    const sourceLabel = document.getElementById('scanSourceLabel');
+    if (!status || !sourceLabel) return;
+    if (sourceLabel.textContent !== label) sourceLabel.textContent = label;
+    if (status.textContent !== value) status.textContent = value;
+  },
+  activeRpcs: new Map(),
+  // Web3 reads may finish after Stop. Only the current scan can consume
+  // the response, and settled reads must release their abort listeners.
+  async waitForScan(request) {
+    const signal = this.scanSignal;
+    if (!signal) return request();
+    signal.throwIfAborted();
+    let onAbort;
+    const stopped = new Promise((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([request(), stopped]);
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  },
+  async withRpc(target, request) {
+    this.scanSignal?.throwIfAborted();
+    const host = scanRpcHost(target.currentProvider?.host);
+    if (!host) return this.waitForScan(request);
+    const active = this.activeRpcs;
+    const display = () => {
+      if (active !== this.activeRpcs) return;
+      const label = active.size > 1 ? 'Active RPCs' : 'Active RPC';
+      this.setSource(label, [...active.keys()].join(' · '));
+    };
+    active.set(host, (active.get(host) || 0) + 1);
+    display();
+    try {
+      return await this.waitForScan(request);
+    } finally {
+      const remaining = active.get(host) - 1;
+      if (remaining) active.set(host, remaining);
+      else active.delete(host);
+      display();
+    }
   },
   setEta(sec){
+    if (window.__wenxenScanCancelRequested && sec) return;
     const etr = document.getElementById('etrText');
     if (!etr) return;
     etr.textContent = (sec && sec > 2) ? `ETA: ${formatSeconds(sec)}` : '';
@@ -4432,6 +4290,7 @@ window.progressUI = {
       try { pc.style.display = 'block'; } catch {}
     } else {
       pc.classList.remove('visible');
+      this.resetStageClock(false);
       try { pc.style.display = 'none'; } catch {}
     }
   }
@@ -5283,8 +5142,8 @@ function getActiveCalendar() {
     // Priority 2: token amount → wei
     if (row && (row.stakedAmount || row.amount)) {
       try {
-        const tokens = BigInt(String(row.stakedAmount || row.amount).replace(/[,_\s]/g, ""));
-        if (tokens > 0n) return tokens * 1000000000000000000n;
+        const wei = parseXenAmountToWei(String(row.stakedAmount || row.amount).replace(/[,_\s]/g, ''));
+        if (wei > 0n) return wei;
       } catch {}
     }
     return 0n;
@@ -5294,31 +5153,11 @@ function getActiveCalendar() {
 let cointoolTable;
 
 function getDashboardEmptyStateRowCount(rowCount) {
-  const explicitCount = Number(rowCount);
-  const counts = [];
-  if (Number.isFinite(explicitCount)) counts.push(explicitCount);
-  if (Array.isArray(window._allUnifiedRows)) counts.push(window._allUnifiedRows.length);
-
+  // Tabulator.getData() deep-clones every action and index just to get a length.
+  const count = Number(rowCount) || window._allUnifiedRows?.length;
+  if (count > 0) return count;
   const table = window.cointoolTable || cointoolTable;
-  if (table) {
-    try {
-      if (typeof table.getDataCount === 'function') {
-        const tableCount = Number(table.getDataCount());
-        if (Number.isFinite(tableCount)) counts.push(tableCount);
-      }
-    } catch {}
-
-    if (typeof table.getData === 'function') {
-      for (const mode of ['all', 'active', undefined]) {
-        try {
-          const rows = mode === undefined ? table.getData() : table.getData(mode);
-          if (Array.isArray(rows)) counts.push(rows.length);
-        } catch {}
-      }
-    }
-  }
-
-  return counts.some(count => count > 0) ? Math.max(...counts) : 0;
+  return table?.getDataCount?.() ?? table?.getData?.()?.length ?? 0;
 }
 
 function updateDashboardEmptyState(rowCount) {
@@ -5538,50 +5377,21 @@ function populateTable(mints) {
         field: "Status",
         headerFilter: "list",
         headerFilterParams: {
-          // Values migrated to Tabulator v6 list format
           values: [
             { label: "All", value: "" },
-            { label: "Maturing", value: "Maturing" },
-            { label: "Claimable", value: "Claimable" },
-            { label: "Mintable", value: "Mintable" },
-            { label: "Claimed", value: "Claimed" },
-            { label: "Unknown", value: "Unknown" },
-            { label: "Ended Early", value: "Ended Early" },
+            ...dashboardStatusOptions.map(value => ({ label: value, value }))
           ]
         },
-        width: 110,
-
-        // ✅ Filter by live/computed status, exact match; blank = All
-        headerFilterFunc: function(headerValue, _rowValue, rowData){
-          const raw = String(headerValue ?? "").trim();
-          if (!raw) return true; // All
-
-          // map a few casual inputs → canonical statuses (defensive for programmatic sets)
-          const q = raw.toLowerCase();
-          const map = {
-            "ready": "claimable",
-            "claim": "claimable",
-            "claimable": "claimable",
-            "mintable": "mintable",
-            "missing": "mintable",
-            "unknown": "unknown",
-            "maturing": "maturing",
-            "pending": "maturing",
-            "claimed": "claimed",
-            "ended early": "ended early",
-          };
-          const target = map[q] || q;
-
-          // ✅ Get the single source of truth for the row's status
-          const currentStatus = computeLiveStatus(rowData).toLowerCase();
-
-          // Perform an exact match
-          return currentStatus === target;
-        },
+        width: 175,
+        headerFilterFunc: matchesDashboardStatus,
 
         formatter: function(cell){
           const rowData = cell.getRow().getData();
-          const live = computeLiveStatus(rowData);
+          const live = dashboardStatus(rowData);
+          if (live === 'Failed' && isCointoolRow(rowData)) {
+            return '<span title="No successful mint was found for these proxies. The mint may have failed or the scanner may have missed the receipt.">Failed</span>';
+          }
+          if (live === 'Ended Early') return live;
           const ownsRow = !!(connectedAccount && connectedAccount.toLowerCase() === (rowData.Owner || '').toLowerCase());
           const total = Number(rowData.VMUs) || 0;
 
@@ -5602,7 +5412,7 @@ function populateTable(mints) {
           const isStranded = failedCount > 0 || recoveredCount > 0;
           const localSubmission = getLocalClaimSubmissionForRow(rowData, actionable);
 
-          if (isLegacyCointoolRow(rowData) && live === 'Unknown') {
+          if (needsRescan(rowData, live)) {
             return 'Needs Rescan';
           }
 
@@ -5621,7 +5431,7 @@ function populateTable(mints) {
           }
 
           if (String(rowData.SourceType || '') === 'XENFT') {
-            if (actionableCount === 0) return live === 'Unknown' ? 'Needs Rescan' : live;
+            if (actionableCount === 0) return live;
             if (!ownsRow) return 'Claimable';
             return `<span class="claim-button" title="Click to claim XENFT #${rowData.Mint_id_Start}.">Claimable</span> ${formatManualClaimSubmissionButton()}`;
           }
@@ -5961,6 +5771,7 @@ function populateTable(mints) {
 
       {
         title: "Est. XEN",
+        headerTooltip: "Mint rewards use the current global rank before late penalties. Stake totals include principal and yield.",
         field: "Est_XEN",
         width: 140,
         hozAlign: "right",
@@ -6119,34 +5930,15 @@ Total: ${fmtTok(totalTok)}${fmtUsd(totalTok)}`;
   cointoolTable.on("tableBuilt", () => {
     // Signal that filter buttons are now ready to work
     window.tableReady = true;
+    flushDashboardFilter();
     console.log('[Filter] Table built - filter buttons now ready');
   });
 
-  // Auto-apply "All" filter ONCE after initial data load to ensure correct totals
-  // This is the ONLY automatic update - simulates single "All" button click
-  const applyAllFilterOnce = () => {
-    if (!initialDataLoaded && window.tableReady && cointoolTable.getDataCount() > 0) {
-      initialDataLoaded = true;
-      console.log('[Filter] Auto-applying "All" filter on initial data load (ONE TIME ONLY)');
-      setTimeout(() => {
-        try {
-          cointoolTable.clearHeaderFilter();
-          cointoolTable.setHeaderFilterValue('Status', '');
-          cointoolTable.setSort('Maturity_Date_Fmt', 'asc');
-          scheduleTableDerivedUpdates('initial-all-filter', { badge: true, delayMs: 0 });
-        } catch (e) {
-          console.warn('[Filter] Failed to auto-apply "All" filter:', e);
-        }
-      }, 500); // Delay to ensure all data is fully loaded
-    }
-  };
-  cointoolTable.on("dataProcessed", applyAllFilterOnce);
-
-  // Badge updates happen from:
-  // 1. Auto-apply "All" filter above (once on page load)
-  // 2. Manual filter button clicks (handled in filter button event listeners)
-  // 3. Manual header filter changes in table (dataFiltered event above)
-  // 4. Calendar date/month/year changes (in unified_view.js)
+  // Do not clear a selection made while the initial data was loading.
+  cointoolTable.on("dataProcessed", () => {
+    initialDataLoaded = true;
+    scheduleTableDerivedUpdates('loaded-filter', { badge: true, delayMs: 0 });
+  });
 
   // VMU Chart wiring. The explicit post-registration call covers cases where
   // Tabulator fires tableBuilt before this listener is attached.
@@ -6158,12 +5950,6 @@ Total: ${fmtTok(totalTok)}${fmtUsd(totalTok)}`;
 
   startStatusTicker();
 
-  // Ensure Status header filter shows 'All' by default
-  try {
-    cointoolTable.on("tableBuilt", () => {
-      try { cointoolTable.setHeaderFilterValue('Status', ''); } catch (_) {}
-    });
-  } catch (_) {}
 }
 
 function formatDurationParts(obj) {
@@ -6499,8 +6285,11 @@ async function performStatusTick() {
 
   if (!updates.length) return;
 
-  // Update the table view
-  cointoolTable.updateData(updates);
+  // A maturity transition can move a row between active status filters.
+  await cointoolTable.updateData(updates);
+  if (cointoolTable.getHeaderFilters().some(filter => filter.field === 'Status')) {
+    cointoolTable.refreshFilter();
+  }
 
   // Persist to IndexedDB so filters & calendar read the same truth.
   // Cointool rows are now batch-rows (RowKind: 'batch') generated at render
@@ -6591,7 +6380,7 @@ function saveUserPreferences(addresses, customRPC, apiKey) {
 // Detects concatenated EVM addresses (0x...0x...) and URLs and splits them.
 function normalizeMultiLineValue(value, type = 'address') {
   if (!value || typeof value !== 'string') return '';
-  const raw = value.replace(/\r\n?/g, '\n').trim();
+  const raw = value.replace(/\\r\\n|\\n|\r\n?/g, '\n').trim();
   if (!raw) return '';
 
   if (type === 'address') {
@@ -6697,10 +6486,6 @@ function normalizePersistedSettingsLists(chain = getCurrentSettingsChain()) {
 }
 
 function normalizeSettingsTextareas() {
-  if (typeof window.normalizeSettingsTextareasEarly === 'function') {
-    window.normalizeSettingsTextareasEarly();
-  }
-
   const chain = getCurrentSettingsChain();
   normalizePersistedSettingsLists(chain);
 
@@ -6724,97 +6509,9 @@ function normalizeSettingsTextareas() {
   }
 }
 
-function isSettingsTabVisible() {
-  const settingsPanel = document.getElementById('tab-settings');
-  if (!settingsPanel) return false;
-  return settingsPanel.classList.contains('active') ||
-    settingsPanel.getAttribute('aria-hidden') === 'false' ||
-    getComputedStyle(settingsPanel).display !== 'none';
-}
-
-function normalizeSettingsTextareasNow() {
-  normalizeSettingsTextareas();
-  const addressEl = document.getElementById('ethAddress');
-  const rpcEl = document.getElementById('customRPC');
-
-  if (addressEl) {
-    const nextValue = normalizeMultiLineValue(addressEl.value || '', 'address');
-    if (nextValue && nextValue !== addressEl.value) {
-      addressEl.value = nextValue;
-      persistSettingsAddress(getCurrentSettingsChain(), nextValue);
-    }
-  }
-
-  if (rpcEl) {
-    const nextValue = normalizeMultiLineValue(rpcEl.value || '', 'rpc');
-    if (nextValue && nextValue !== rpcEl.value) {
-      rpcEl.value = nextValue;
-      persistSettingsRPC(getCurrentSettingsChain(), nextValue, {
-        saveCustom: localStorage.getItem(`${getCurrentSettingsChain()}_customRPC`) !== null
-      });
-    }
-  }
-}
-
-function installSettingsTextareaVisibilityNormalizer() {
-  if (window.__settingsTextareaVisibilityNormalizerInstalled) return;
-  window.__settingsTextareaVisibilityNormalizerInstalled = true;
-
-  const runSoon = () => {
-    normalizeSettingsTextareasNow();
-    requestAnimationFrame(normalizeSettingsTextareasNow);
-    setTimeout(normalizeSettingsTextareasNow, 0);
-    setTimeout(normalizeSettingsTextareasNow, 50);
-    setTimeout(normalizeSettingsTextareasNow, 150);
-    setTimeout(normalizeSettingsTextareasNow, 500);
-  };
-
-  const settingsPanel = document.getElementById('tab-settings');
-  if (settingsPanel && typeof MutationObserver !== 'undefined') {
-    const observer = new MutationObserver(() => {
-      if (isSettingsTabVisible()) runSoon();
-    });
-    observer.observe(settingsPanel, {
-      attributes: true,
-      attributeFilter: ['class', 'style', 'aria-hidden']
-    });
-  }
-
-  document.addEventListener('tabChanged', event => {
-    if (event?.detail?.tabId === 'tab-settings') runSoon();
-  });
-
-  document.addEventListener('click', event => {
-    if (event.target?.closest?.('[data-target="tab-settings"]')) runSoon();
-  }, true);
-
-  ['ethAddress', 'customRPC'].forEach(id => {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.addEventListener('focus', runSoon);
-    el.addEventListener('input', () => {
-      if (isSettingsTabVisible()) requestAnimationFrame(normalizeSettingsTextareasNow);
-    });
-  });
-
-  setInterval(() => {
-    if (isSettingsTabVisible()) normalizeSettingsTextareasNow();
-  }, 250);
-}
-
 window.normalizePersistedSettingsLists = normalizePersistedSettingsLists;
 window.normalizeSettingsTextareas = normalizeSettingsTextareas;
-window.normalizeSettingsTextareasNow = normalizeSettingsTextareasNow;
 normalizePersistedSettingsLists();
-installSettingsTextareaVisibilityNormalizer();
-
-document.addEventListener('click', event => {
-  if (!event.target?.closest?.('[data-target="tab-settings"]')) return;
-  normalizeSettingsTextareasNow();
-  requestAnimationFrame(normalizeSettingsTextareasNow);
-  setTimeout(normalizeSettingsTextareasNow, 0);
-  setTimeout(normalizeSettingsTextareasNow, 100);
-}, true);
 
 function loadUserPreferences() {
   // Load addresses - chain-specific (migration should have already run)
@@ -6992,7 +6689,7 @@ function validateInputs() {
 
   // RPC is optional - we have defaults for each chain
   // Only validate if user has entered something
-  const hasValidRpc = !rpcText || splitMultiLineValue(rpcText, 'rpc').some(s => s.startsWith("http"));
+  const hasValidRpc = (!rpcText && !!window.chainManager?.getRPCEndpoints().length) || splitMultiLineValue(rpcText, 'rpc').some(s => s.startsWith("http"));
   const missing = [];
   if (!hasAddress) missing.push('wallet address');
   if (hasInvalidAddress) missing.push('valid wallet address');
@@ -7000,7 +6697,7 @@ function validateInputs() {
   if (!hasValidRpc) missing.push('valid RPC URL');
 
   const ready = missing.length === 0;
-  if (scanBtn) scanBtn.disabled = !ready;
+  if (scanBtn) scanBtn.disabled = !ready || scanBtn.hasAttribute('aria-busy');
   if (scanSetupHint) {
     scanSetupHint.textContent = ready ? '' : `Scan setup needed: ${missing.join(', ')}.`;
     scanSetupHint.classList.toggle('warning', !ready);
@@ -7651,14 +7348,13 @@ async function fetchPostMintActions(address, etherscanApiKey) {
   const progressEl = document.getElementById("tokenProgressText");
   const etrEl = document.getElementById("etrText");
   const tokenProgressBar = document.getElementById("tokenProgressBar");
-  const rpcStatusEl = document.getElementById("rpcStatus");
 
 
   // heartbeat (lets you see if we're waiting on network)
   window.__scanLastActivityTs = Date.now();
   const heartbeat = setInterval(() => {
     const dt = Math.floor((Date.now() - (window.__scanLastActivityTs || Date.now())) / 1000);
-    if (rpcStatusEl) rpcStatusEl.textContent = dt >= 3 ? `⏳ ${dt}s since last reply` : "";
+    if (etrEl) etrEl.textContent = dt >= 3 ? `${dt}s since last reply` : "";
   }, 2000);
 
   // -------- Resume logic (and "first tx" pre-skip) --------
@@ -7722,6 +7418,7 @@ async function fetchPostMintActions(address, etherscanApiKey) {
   let chunksDone = 0;
   let lastUiUpdate = 0;
   const startedAt = Date.now();
+  progressUI.setSource('Explorer', 'Etherscan');
 
   for (let startBlock = resumeFrom; startBlock <= latestBlock; startBlock += CHUNK_SIZE) {
     const endBlock = Math.min(startBlock + CHUNK_SIZE - 1, latestBlock);
@@ -7739,7 +7436,7 @@ async function fetchPostMintActions(address, etherscanApiKey) {
       const remainingSec = rate > 0 ? remainingChunks / rate : 0;
 
       if (progressEl) {
-        progressUI.setStage('Fetching transactions', chunksDone, totalChunks, `blocks ${startBlock}→${endBlock}`);
+        progressUI.setStage('fetching', 'Fetching transactions', chunksDone, totalChunks, `Blocks ${startBlock}–${endBlock}`);
       }
       progressUI.setEta(remainingSec);
       tokenProgressBar.value = chunksDone;
@@ -8459,7 +8156,7 @@ window.addEventListener("DOMContentLoaded", validateSettings);
 // per-proxy scanner in js/scanners/cointool_scanner.js. Kept here only:
 // the bare scanMints() wrapper below, which delegates to the new scanner.
 
-async function scanMints() {
+async function scanMints(options) {
   console.log('[COINTOOL] scanMints() called. window.cointool=', !!window.cointool, 'window.cointool.scan=', typeof window.cointool?.scan);
   const addressInput = normalizeMultiLineValue(document.getElementById("ethAddress").value.trim(), 'address');
   document.getElementById("ethAddress").value = addressInput;
@@ -8480,7 +8177,8 @@ async function scanMints() {
 
   const rpcs = rpcEndpoints.length ? rpcEndpoints : getRpcList();
   web3 = new Web3(rpcs[0] || DEFAULT_RPC);
-  ETHERSCAN_CHAIN_ID = await web3.eth.getChainId();
+  progressUI.setStage('preparing', 'Connecting to Cointool RPC');
+  ETHERSCAN_CHAIN_ID = await progressUI.withRpc(web3, () => web3.eth.getChainId());
 
   const currentContractAddress = window.chainManager?.getContractAddress('COINTOOL') || CONTRACT_ADDRESS;
   CONTRACT_ADDRESS = currentContractAddress;
@@ -8496,7 +8194,7 @@ async function scanMints() {
   // Delegate to the per-proxy scanner (DB v4). It opens the DB, paginates
   // Etherscan, and writes per-proxy records to the `proxies` store.
   console.log('[COINTOOL] delegating to window.cointool.scan()...');
-  await window.cointool.scan();
+  await window.cointool.scan(options);
   console.log('[COINTOOL] window.cointool.scan() returned. cointoolDb=', !!window.cointoolDb);
   dbInstance = window.cointoolDb || window.dbInstance || dbInstance;
   window.dbInstance = dbInstance;
@@ -8556,11 +8254,14 @@ function setMaturityHeaderFilter(dateObj) {
     }
   } catch {}
 }
+let calendarUpdateGeneration = 0;
+
 function updateCalendar() {
   if (window._unifyWrappedCalendar && typeof window.updateUnifiedCalendar === "function" && window.updateCalendar !== updateCalendar) {
     return window.updateUnifiedCalendar();
   }
 
+  const updateGeneration = ++calendarUpdateGeneration;
   getAllMints(dbInstance).then(allTokens => {
     const nowSec  = Math.floor(Date.now() / 1000);
     const dateMap = {};
@@ -8587,9 +8288,10 @@ function updateCalendar() {
       }
     }
 
+    if (updateGeneration !== calendarUpdateGeneration) return;
+
     window.calendarController?.update?.(dateMap, {
       hideOtherMonthDays: true,
-      onDateClick: setMaturityHeaderFilter,
       onDateChange: setMaturityHeaderFilter,
       onClear: null,
       onMonthYearChange: null,
@@ -8764,7 +8466,7 @@ async function connectWallet() {
       // ✅ FIX: Call withdraw() with no arguments
       const tx = await executeWithAutoRescan(
         xenContract.methods.withdraw().send({ from: connectedAccount }),
-        'XEN Stake withdraw'
+        'XEN Stake withdraw', null, 'stake'
       );
 
       if (typeof showToast === 'function') {
@@ -8854,7 +8556,7 @@ async function connectWallet() {
       const tx = await executeWithAutoRescan(
         stake.methods.endStake(tokenId).send({ from: connectedAccount }),
         'Stake XENFT end',
-        tokenId
+        tokenId, 'stake-xenft'
       );
 
       if (typeof showToast === 'function') {
@@ -8896,7 +8598,7 @@ async function connectWallet() {
       const tx = await executeWithAutoRescan(
         torrent.methods.bulkClaimMintReward(tokenId, connectedAccount).send({ from: connectedAccount }),
         'XENFT claim',
-        tokenId
+        tokenId, 'xenft'
       );
       if (typeof showToast === 'function') {
         showToast(`XENFT #${tokenId} claim submitted: ${tx.transactionHash}`, "success");
@@ -9105,8 +8807,8 @@ window.onload = async () => {
   loadUserPreferences();
   try { initShowMaskToggles(); } catch {}
   validateInputs();
-  // Check if we should auto-run RPC import for single RPC
-  checkAutoImportRPCs();
+  window.rpcHealth?.render();
+  if (document.getElementById('rpcAutoRefresh').checked) importAndRankRPCs(true);
   try {
     dbInstance = await openDB();
     window.dbInstance = dbInstance;
@@ -9359,19 +9061,6 @@ function setStatusHeaderFilter(statusText) {
 }
 
 // New helper: set the Maturity Date header filter value programmatically (by text)
-function setMaturityHeaderFilterText(text) {
-  const root = document.querySelector('.tabulator-col[tabulator-field="Maturity_Date_Fmt"] .tabulator-header-filter');
-  const input = root ? root.querySelector('input') : null;
-  if (!input) {
-    if (window.cointoolTable) setTimeout(() => setMaturityHeaderFilterText(text), 200);
-    return;
-  }
-  input.value = text || "";
-  input.dispatchEvent(new Event('input', { bubbles: true }));
-  input.dispatchEvent(new Event('change', { bubbles: true }));
-}
-
-
 // Delete ALL IndexedDBs completely (including new chain-specific ones)
 async function clearAllAppData() {
   console.log("Clearing all app data and databases...");
@@ -11103,6 +10792,45 @@ function setStatusHeaderFilter(statusText) {
   }
 }
 
+// Tabulator can be built long before the initial IndexedDB read finishes.
+let pendingDashboardFilter = null;
+
+function requestDashboardFilter(apply, label) {
+  pendingDashboardFilter = apply;
+  if (!window.tableReady || window.__wenxenInitialDataLoading) {
+    const loading = document.getElementById('xenTotalLoading');
+    loading.textContent = `Loading totals for ${label}…`;
+    loading.hidden = false;
+    return;
+  }
+  flushDashboardFilter();
+}
+
+function flushDashboardFilter() {
+  if (!window.tableReady || window.__wenxenInitialDataLoading) return;
+  const apply = pendingDashboardFilter;
+  pendingDashboardFilter = null;
+  apply?.(window.cointoolTable);
+  // Bulk row replacement suppresses the normal dataFiltered badge update.
+  updateXENTotalBadge();
+}
+
+window.addEventListener('unifiedDataRefresh', flushDashboardFilter);
+// Bulk loads suppress table filter events. Refresh after pending filters are applied.
+window.addEventListener('unifiedDataRefresh', () => {
+  if (vmuChart && !document.getElementById('vmuChartBody').hidden) updateVmuChart();
+});
+
+function syncDashboardChip(status, hasDate) {
+  const selected = document.querySelector('.filter-chips .chip.active')?.dataset.filter;
+  const isDateChip = selected && selected !== 'matured' && selected !== 'all-maturing';
+  if (isDateChip && hasDate && status === 'Maturing') return;
+  const key = status === 'Matured' ? 'matured' : status === 'Maturing' ? 'all-maturing' : '';
+  document.querySelectorAll('.filter-chips .chip').forEach(chip => {
+    chip.classList.toggle('active', chip.dataset.filter === key);
+  });
+}
+
 // Wire up the chips once
 (function initStatusChips(){
   const container = document.querySelector('.filter-chips');
@@ -11130,18 +10858,12 @@ function setStatusHeaderFilter(statusText) {
     // Check if mobile view and handle dropdown
     if (window.innerWidth <= 768) {
       const currentActive = container.querySelector('.chip.active');
-      if (btn === currentActive) {
-        // Toggle dropdown
-        container.classList.toggle('expanded');
-
-        if (container.classList.contains('expanded')) {
-          updateMobileDropdownContent();
-        }
+      if (btn === currentActive && !container.classList.contains('expanded')) {
+        container.classList.add('expanded');
+        window.updateMobileDropdownContent?.();
         return;
-      } else if (container.classList.contains('expanded')) {
-        // Select option and close dropdown
-        container.classList.remove('expanded');
       }
+      container.classList.remove('expanded');
     }
 
     // Toggle active highlight
@@ -11155,51 +10877,26 @@ function setStatusHeaderFilter(statusText) {
 
     const action = btn.dataset.filter || '';
 
-    if (action === '') {
-      // All: clear all header filters and ensure Status is set to All
-      if (window.cointoolTable && window.tableReady) {
-        window.cointoolTable.clearHeaderFilter();
-        try { window.cointoolTable.setHeaderFilterValue('Status', ''); } catch (_) {}
-        try { window.cointoolTable.setSort('Maturity_Date_Fmt', 'asc'); } catch (_) {}
-        console.log('[Filter] Applied "All" filter immediately');
-        console.log('[Filter DEBUG] Total rows in table:', window.cointoolTable.getData().length);
-        console.log('[Filter DEBUG] Active/filtered rows:', window.cointoolTable.getData("active").length);
-        // Check what filters are actually applied
-        const statusFilter = window.cointoolTable.getHeaderFilters().find(f => f.field === 'Status');
-        console.log('[Filter DEBUG] Status filter value after clear:', statusFilter ? statusFilter.value : 'no filter');
-        // Force immediate XEN badge update
-        setTimeout(() => updateXENTotalBadge(), 100);
-      } else {
-        console.log('[Filter] Table not ready - queueing "All" filter');
-        // Queue the action to run when table is ready
-        setTimeout(() => {
-          if (window.cointoolTable && window.tableReady) {
-            window.cointoolTable.clearHeaderFilter();
-            try { window.cointoolTable.setHeaderFilterValue('Status', ''); } catch (_) {}
-            try { window.cointoolTable.setSort('Maturity_Date_Fmt', 'asc'); } catch (_) {}
-            console.log('[Filter] Applied queued "All" filter');
-            // Force immediate XEN badge update
-            setTimeout(() => updateXENTotalBadge(), 100);
-          }
-        }, 500);
-      }
-      return;
-    }
-
     const now = new Date();
     let y = now.getFullYear();
     let m = now.getMonth(); // 0..11
     let maturityValue;
-    let statusValue = ''; // Default to no status filter
+    let statusValue = 'Maturing';
 
     switch (action) {
+      case '':
+        maturityValue = '';
+        statusValue = '';
+        break;
+      case 'matured':
+        maturityValue = '';
+        statusValue = 'Matured';
+        break;
       case 'all-maturing':
         maturityValue = ''; // No date filter
-        statusValue = 'Maturing';
         break;
       case 'this-month':
         maturityValue = `${y} ${MONTHS[m]}`;
-        statusValue = 'Maturing';
         break;
       case 'next-month':
         m = (m + 1) % 12;
@@ -11208,7 +10905,6 @@ function setStatusHeaderFilter(statusText) {
         break;
       case 'this-year':
         maturityValue = String(y);
-        statusValue = 'Maturing';
         break;
       case 'next-year':
         maturityValue = String(y + 1);
@@ -11223,36 +10919,13 @@ function setStatusHeaderFilter(statusText) {
         maturityValue = '';
     }
 
-    // Apply the maturity filter (month/year or year only; no day part)
-    if (window.tableReady) {
-      setMaturityHeaderFilterText(maturityValue);
-      // Apply the status filter
-      try { window.cointoolTable?.setHeaderFilterValue('Status', statusValue); } catch (_) {}
-      // For 'this-year' filter, also reset Type to 'All'
-      if (action === 'this-year') {
-        try { window.cointoolTable?.setHeaderFilterValue('SourceType', ''); } catch (_) {}
-      }
-      try { window.cointoolTable?.setSort('Maturity_Date_Fmt', 'asc'); } catch (_) {}
-      console.log(`[Filter] Applied "${btn.textContent.trim()}" filter immediately`);
-      // Force immediate XEN badge update
-      setTimeout(() => updateXENTotalBadge(), 100);
-    } else {
-      console.log(`[Filter] Table not ready - queueing "${btn.textContent.trim()}" filter`);
-      // Queue the action to run when table is ready
-      setTimeout(() => {
-        if (window.tableReady) {
-          setMaturityHeaderFilterText(maturityValue);
-          try { window.cointoolTable?.setHeaderFilterValue('Status', statusValue); } catch (_) {}
-          if (action === 'this-year') {
-            try { window.cointoolTable?.setHeaderFilterValue('SourceType', ''); } catch (_) {}
-          }
-          try { window.cointoolTable?.setSort('Maturity_Date_Fmt', 'asc'); } catch (_) {}
-          console.log(`[Filter] Applied queued "${btn.textContent.trim()}" filter`);
-          // Force immediate XEN badge update
-          setTimeout(() => updateXENTotalBadge(), 100);
-        }
-      }, 500);
-    }
+    requestDashboardFilter(table => {
+      if (!maturityValue) table.clearFilter(true);
+      table.setHeaderFilterValue('Maturity_Date_Fmt', maturityValue);
+      table.setHeaderFilterValue('Status', statusValue);
+      if (action === 'this-year') table.setHeaderFilterValue('SourceType', '');
+      table.setSort('Maturity_Date_Fmt', 'asc');
+    }, btn.textContent.trim());
   });
 
   // Handle window resize to close mobile dropdown when switching to desktop
@@ -11942,8 +11615,11 @@ document.addEventListener('DOMContentLoaded', () => {
   // Initialize estXenTotal tooltip - replaced by xen-breakdown.js
   // initializeXenTotalTooltip();
 
-  // initial one-time fetch at load
+  // Refresh estimates without rescanning the underlying mint records.
   fetchXenGlobalRank();
+  window.wenxen?.backgroundJobs?.start('xenGlobalRank', fetchXenGlobalRank, 300000, {
+    immediate: false, lowPriority: true, skipWhenHidden: true
+  });
 
   // initial status text
   updateXenPriceStatus();
@@ -12041,7 +11717,13 @@ document.addEventListener('DOMContentLoaded', () => {
   // Refresh XEN price when chain changes
   if (window.chainManager) {
     window.chainManager.onChainChange(() => {
-      console.log('Chain changed, refreshing XEN/CBXEN price');
+      window.__xenGlobalRank = null;
+      __crankLast = { ok: false, ts: 0 };
+      updateCrankStatus();
+      setTimeout(fetchXenGlobalRank, 0);
+      xenUsdPrice = null;
+      xenPriceLast = { ok: false, ts: null };
+      updateXenPriceStatus();
       if (window.wenxen?.backgroundJobs) window.wenxen.backgroundJobs.runSoon('xenPrice', 0);
       else fetchXenUsdPrice();
     });

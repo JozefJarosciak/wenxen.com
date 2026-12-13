@@ -172,6 +172,49 @@
 .progress-fill.maturing { background: linear-gradient(90deg, #fd7e14, #ff922b); }
 .progress-fill.claimable { background: linear-gradient(90deg, #28a745, #40c057); }
 
+/* Initial IndexedDB load progress */
+.summary-loading-cell {
+  padding: 14px 20px !important;
+}
+
+.summary-loading-content {
+  width: min(440px, 100%);
+  margin: 0 auto;
+}
+
+.summary-loading-text {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+  color: #495057;
+  text-align: left;
+  white-space: normal;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+}
+
+#summaryLoadingElapsed:not(:empty) {
+  margin-top: 5px;
+  text-align: right;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.summary-loading-progress {
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #dee2e6;
+}
+
+.summary-loading-progress-bar {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #0d6efd, #56a3ff);
+  transition: width 0.2s ease;
+}
+
 /* Dark mode theming */
 body.dark-mode #summaryContainer.option2 {
   background: #343a40;
@@ -218,6 +261,14 @@ body.dark-mode .metric-secondary {
 
 body.dark-mode .progress-indicator {
   background: #495057;
+}
+
+body.dark-mode .summary-loading-text {
+  color: #cbd5e1;
+}
+
+body.dark-mode .summary-loading-progress {
+  background: #1f2937;
 }
 
 

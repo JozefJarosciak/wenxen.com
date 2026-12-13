@@ -11,7 +11,7 @@ function logChainRpc(...args) {
 // Helper to split concatenated URLs that may have lost their newlines
 function splitConcatenatedUrls(value) {
   if (!value || typeof value !== 'string') return [];
-  const raw = value.replace(/\r\n?/g, '\n').trim();
+  const raw = value.replace(/\\r\\n|\\n|\r\n?/g, '\n').trim();
   if (!raw) return [];
 
   // Detect both normal separated URLs and concatenated URLs
@@ -686,6 +686,11 @@ class ChainManager {
 
   // Get chain-specific RPC endpoints
   getRPCEndpoints() {
+    const urls = this.getConfiguredRPCEndpoints();
+    return window.rpcHealth?.available(urls, this.getCurrentChain()) ?? urls;
+  }
+
+  getConfiguredRPCEndpoints() {
     const config = this.getCurrentConfig();
     const chain = this.getCurrentChain();
 

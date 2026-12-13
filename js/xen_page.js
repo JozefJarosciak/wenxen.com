@@ -668,7 +668,7 @@
     // Listen for chain changes
     if (window.chainManager) {
       window.chainManager.onChainChange(() => {
-        console.log('[XEN Page] Chain changed, refreshing data...');
+        if (!document.getElementById('tab-xen').classList.contains('active')) return;
         refreshAllData();
       });
     }

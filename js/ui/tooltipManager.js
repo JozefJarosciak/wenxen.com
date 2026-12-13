@@ -333,7 +333,8 @@ Total: ${fmtTok(totalTok)}${fmtUsd(totalTok)}`;
     const est = Number(estNumber || 0);
     const label = (row?.SourceType === "XENFT") ? "XENFT" : "Cointool";
     return `${label}
-Mint Reward: ${est.toLocaleString()}${usdStr(est)}`;
+Mint Reward at current global rank: ${est.toLocaleString()}${usdStr(est)}
+Uses the mint-time AMP/EAA frozen by the XEN contract. The final reward can rise as global rank grows; late-claim penalties are not included.`;
   }
 };
 

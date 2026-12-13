@@ -3,10 +3,10 @@
 
 (function() {
   const autoRescanManager = {
-    scheduled: false,
+    timer: null,
     enabled: false, // Disabled by default
     delay: 120000, // 2 minutes (120 seconds) default - Etherscan needs time to index
-    pendingTxs: new Set(),
+    pendingTxs: new Map(),
 
     // Initialize from localStorage
     init() {
@@ -23,107 +23,58 @@
         }
       }
 
-      console.log(`[Auto-Rescan] Initialized: enabled=${this.enabled}, delay=${this.delay}ms`);
     },
 
-    // Schedule an auto-rescan after successful transaction
-    scheduleRescan(txType, txHash) {
-      // Check if auto-rescan is enabled
-      if (!this.enabled) {
-        console.log(`[Auto-Rescan] Disabled, skipping rescan after ${txType}`);
-        return;
-      }
-
-      const key = txHash || txType || String(Date.now());
-      this.pendingTxs.add(key);
-
-      if (this.scheduled) {
-        console.log(`[Auto-Rescan] Coalesced ${txType} into pending rescan (${this.pendingTxs.size} txs)`);
-        return;
-      }
-
-      this.scheduled = true;
-      const delaySeconds = Math.round(this.delay / 1000);
-      console.log(`[Auto-Rescan] Scheduled rescan after ${txType} in ${delaySeconds}s (tx: ${txHash})`);
-
-      // Show toast notification about scheduled rescan
-      if (typeof showToast === 'function') {
-        showToast(`Auto-rescan scheduled in ${delaySeconds} seconds...`, "info");
-      }
-
-      setTimeout(() => {
-        const pendingCount = this.pendingTxs.size;
-        this.pendingTxs.clear();
-        this.scheduled = false;
-        this.triggerRescan(`${txType}${pendingCount > 1 ? ` (${pendingCount} txs)` : ''}`);
-      }, this.delay);
+    // Each confirmed transaction gets its full indexing delay.
+    scheduleRescan(mode, hash, chain) {
+      if (!this.enabled || !hash || !chain) return;
+      if (!['stake', 'stake-xenft', 'xenft', 'cointool'].includes(mode)) return;
+      this.pendingTxs.set(chain + ':' + hash, { mode, chain, due: Date.now() + this.delay });
+      if (this.pendingTxs.size === 1) window.showToast?.('Confirmed. Auto-rescan in ' + this.delay / 1000 + ' seconds.', 'info');
+      this.arm();
     },
 
-    // Trigger the actual rescan
-    triggerRescan(txType) {
-      console.log(`[Auto-Rescan] Triggering rescan after ${txType}...`);
+    arm() {
+      clearTimeout(this.timer);
+      if (!this.enabled || !this.pendingTxs.size) return;
+      const due = Math.min(...Array.from(this.pendingTxs.values(), item => item.due));
+      this.timer = setTimeout(() => this.flush(), Math.max(500, due - Date.now()));
+    },
 
-      // Show toast notification
-      if (typeof showToast === 'function') {
-        showToast(`Auto-rescan starting...`, "info");
-      }
-
-      // Try to click the scan button if it's available and not disabled
-      const scanBtn = document.getElementById('scanBtn');
-      if (scanBtn && !scanBtn.disabled && !scanBtn.hasAttribute('aria-busy')) {
-        console.log('[Auto-Rescan] Clicking scan button...');
-        scanBtn.click();
-      } else {
-        // Fallback: refresh the unified view
-        console.log('[Auto-Rescan] Scan button unavailable, refreshing data...');
-        if (typeof window.refreshUnified === 'function') {
-          window.refreshUnified().catch(err =>
-            console.error('[Auto-Rescan] Refresh failed:', err)
-          );
+    async flush() {
+      if (!this.enabled) return;
+      const button = document.getElementById('scanBtn');
+      const chain = window.chainManager?.getCurrentChain();
+      const ready = [...this.pendingTxs].filter(([, item]) => item.due <= Date.now());
+      const modes = new Set();
+      for (const [id, item] of ready) {
+        if (item.chain !== chain) {
+          window.showToast?.('Switch back to ' + item.chain + ' and scan to refresh your transaction.', 'info');
+        } else if (button?.hasAttribute('aria-busy') || window.__scanUnifiedActive) {
+          item.due = Date.now() + 5000;
+          continue;
+        } else if (!button || button.disabled || !window.runConfirmedScan) {
+          window.showToast?.('Auto-rescan unavailable. Check scan settings and scan manually.', 'info');
+        } else {
+          modes.add(item.mode);
         }
+        this.pendingTxs.delete(id);
       }
-    },
-
-    // Monitor transaction and schedule rescan on success
-    async monitorTransaction(txPromise, txType, tokenId = '') {
-      try {
-        const tx = await txPromise;
-        const txHash = tx.transactionHash || tx.hash;
-
-        // Show success toast
-        if (typeof showToast === 'function') {
-          const message = tokenId
-            ? `${txType} #${tokenId} submitted: ${txHash}`
-            : `${txType} submitted: ${txHash}`;
-          showToast(message, "success");
-        }
-
-        // Schedule auto-rescan (will check if enabled internally)
-        this.scheduleRescan(txType, txHash);
-
-        return tx;
-      } catch (err) {
-        console.error(`[Auto-Rescan] ${txType} failed:`, err);
-        throw err;
-      }
-    },
-
-    // Wrap existing transaction calls with auto-rescan
-    wrapTransaction(txFunction, txType, tokenId = '') {
-      return async (...args) => {
+      for (const mode of modes) {
+        if (!this.enabled || chain !== window.chainManager.getCurrentChain()) break;
         try {
-          const txPromise = txFunction(...args);
-          return await this.monitorTransaction(txPromise, txType, tokenId);
-        } catch (err) {
-          // Re-throw error for proper handling upstream
-          throw err;
+          await window.runConfirmedScan(mode);
+        } catch {
+          window.showToast?.('Auto-rescan failed. Please scan again.', 'error');
         }
-      };
+      }
+      this.arm();
     },
 
     // Enable/disable auto-rescan
     setEnabled(enabled) {
       this.enabled = enabled;
+      if (!enabled) { clearTimeout(this.timer); this.pendingTxs.clear(); }
       localStorage.setItem('autoRescanEnabled', String(enabled));
       console.log(`[Auto-Rescan] ${enabled ? 'Enabled' : 'Disabled'}`);
     },
